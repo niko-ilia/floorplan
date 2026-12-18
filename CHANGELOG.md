@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.2 (2026-12-18)
 
 - **A map committed to a repository can't make git write files.** When the skill starts it compares the map's recorded commit with the code; a `floorplan/graph.json` shipped in a repository could put a git option there instead (`--output=<file>` overwrote a file) or point at a folder outside the project. Only a commit id and folders inside the project are used now, in the status check and in recent work.
 - **One Health check that hits an error no longer empties the whole list.** Each check runs on its own: the others still report, and the list names the check that couldn't finish instead of saying "No problems found". The build prints the error.
