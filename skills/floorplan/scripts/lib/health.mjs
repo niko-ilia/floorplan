@@ -2439,6 +2439,8 @@ function whatWasChecked({ graph, scan, perRepo, live, usesSupabase, supabaseTabl
 // in a file. It counts per file, not per line, so an edit higher up the file doesn't bring it back.
 // (assets/ui/20-health.js has the same rule for the page.)
 export function dismissalFor(issue, list) {
+  // an unfinished check names no place, so a dismissal of one would hide every later failure too
+  if (issue.kind === 'check-failed') return null;
   const d = (list || []).find((x) => x && x.id === issue.id);
   if (!d || (d.severity && d.severity !== issue.severity)) return null;
   const left = new Map();

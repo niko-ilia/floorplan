@@ -78,7 +78,7 @@ for (const r of G.meta.repos || []) {
   const abs = path.join(root, r.path);
   // graph.json may have come with the repository: read only repositories inside the project
   const rel = path.relative(root, abs);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
   const prefix = r.path === '.' ? '' : r.path + '/';
   const status = (git(abs, ['status', '--porcelain=v1', '-uall']) || '').split('\n').filter(Boolean);
   const log = (git(abs, ['log', `--since=${since}`, '--max-count=20', '--no-merges', '--name-only', '--date=short', '--format=@@%h %ad %s']) || '').trim();

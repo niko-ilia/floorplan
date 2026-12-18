@@ -26,6 +26,7 @@
   let dismissed = SC.exported || SERVER ? built : SC.store.get(STORE_KEY, built);
   const locsOf = (issue) => (issue.locations || []).map((l) => `${l.file}:${l.line}`);
   const dismissalOf = (issue) => {
+    if (issue.kind === 'check-failed') return null;
     const d = dismissed.find((x) => x.id === issue.id);
     if (!d || (d.severity && d.severity !== issue.severity)) return null;
     const left = new Map();
@@ -192,7 +193,7 @@
       <div class="hc-a">
         ${onMap(issue) ? `<button class="btn soft" data-hc-show="${idx}">${SC.iconI('search')}Show on map</button>` : ''}
         ${SC.exported ? '' : here(issue) ? `<button class="btn soft" data-hc-here="${idx}">${SC.iconI('spark')}Resolve on the map</button>` : `<button class="btn soft" data-hc-fix="${idx}">${SC.iconI('spark')}${FIX} with ${A.name}</button>`}
-        ${canDismiss ? `<button class="btn soft" data-hc-dismiss="${idx}">${SC.iconI('check')}Not a problem</button>` : ''}
+        ${canDismiss && issue.kind !== 'check-failed' ? `<button class="btn soft" data-hc-dismiss="${idx}">${SC.iconI('check')}Not a problem</button>` : ''}
       </div>
     </div>`;
   };

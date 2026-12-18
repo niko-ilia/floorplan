@@ -312,3 +312,23 @@ test('every new window in the page goes through openWindow, except the Health re
   assert.match(rest, /if \(SC\.store\.persistent === false && SC\.openWindow\) opened = SC\.openWindow\(url, \{ quiet: true \}\);/);
   assert.match(rest, /if \(report && !opened\) SC\.showAddress\(url\);/, 'a blocked report shows its address once the dismissal is saved');
 });
+
+// ---------- saving a flow ----------
+
+test('a flow the map server refuses to save (its file is broken) is kept in the browser instead', async () => {
+  const src = piece('const serverApi = (method, body) =>');
+  const saved = new Map();
+  const run = (answer) => {
+    saved.clear();
+    const ctx = {
+      window: { FLOORPLAN_SERVER: { token: 't' } }, FLOWS_KEY: 'flows:Shop', toStored: (f) => f,
+      store: { get: (k, d) => saved.get(k) ?? d, set: (k, v) => saved.set(k, v) },
+      fetch: async () => answer,
+    };
+    return vm.runInNewContext(src + '\n;saveCustomFlow', ctx)({ id: 'f1', title: 'New' });
+  };
+  await run({ ok: false, status: 409, json: async () => ({ error: "custom-flows.json isn't valid JSON" }) });
+  assert.deepEqual(Array.from(saved.get('flows:Shop') || [], (f) => f.id), ['f1'], 'kept in the browser');
+  await run({ ok: true, status: 200, json: async () => ({ flows: [] }) });
+  assert.equal(saved.get('flows:Shop'), undefined, 'saved by the server: nothing in the browser');
+});
