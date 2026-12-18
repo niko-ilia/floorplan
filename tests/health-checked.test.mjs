@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { SKILL, makeProject, run, scanAndBuild, readGraph, cleanup } from './helpers.mjs';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { REPO, SKILL, lib, makeProject, run, scanAndBuild, shopApp, readJson, readGraph, cleanup } from './helpers.mjs';
 
 const ARCH = { project: { name: 'Sample', summary: 'A sample app.' }, nodes: [{ id: 'app', label: 'App', kind: 'service', summary: 'The app.', paths: ['**'] }] };
 const byCheck = (graph) => Object.fromEntries(graph.health.checked.map((c) => [c.check, c]));
@@ -142,7 +144,7 @@ function panel(health) {
   const h = (s) => String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
   const SC = {
     graph: { health, meta: { rootName: 'sample' } }, h, exported: false, agent: { name: 'Claude', app: 'Claude Code' },
-    store: { get: (k, d) => d, set() {} }, icons: {}, state: {},
+    store: { get: (k, d) => d, set() {} }, icons: {}, state: {}, technical: () => false, exists: () => false,
     icon: () => '', iconI: () => '', plural: (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`,
     addHeaderButton: (b) => { button = Object.assign(el(), b); return button; },
     addPanelSection: (where, fn) => { sections[where] = fn; },
@@ -174,4 +176,79 @@ test('the Health panel lists what was checked, the gaps standing out, with file 
   const old = panel({ summary: { high: 0, medium: 0, low: 0 }, issues: [] });
   assert.doesNotMatch(old.list, /What was checked/);
   assert.match(old.list, /Nothing stood out\./);
+});
+
+test('a check that hits an error doesn\'t empty Health: the others still report, and the map says which one failed', async () => {
+  const { buildHealth } = await lib('health.mjs');
+  const root = shopApp();
+  try {
+    scanAndBuild(root);
+    const scan = readJson(path.join(root, 'floorplan', '.cache', 'scan.json'));
+    const arch = readJson(path.join(root, 'floorplan', 'architecture.json'));
+    const graph = readGraph(root);
+    // an entry the endpoint check doesn't expect makes that check throw
+    scan.routes = [null, ...scan.routes];
+    const errors = [];
+    const health = buildHealth({ graph, scan, arch, root, onError: (label, e) => errors.push([label, e.message]) });
+    assert.ok(health.issues.some((i) => i.kind === 'secret'), 'the secrets check still reports the hard-coded password');
+    const failed = health.issues.find((i) => i.kind === 'check-failed');
+    assert.ok(failed, 'an issue says a check failed');
+    assert.match(failed.title, /Endpoint sign-in/);
+    assert.notEqual(failed.severity, 'low');
+    assert.deepEqual(errors.map(([label]) => label), ['Endpoint sign-in']);
+    const c = byCheck({ health });
+    assert.equal(c.endpoints.checked, false);
+    assert.equal(c.endpoints.loud, true);
+    assert.match(c.endpoints.text, /couldn’t finish/);
+    assert.doesNotMatch(panel(health).list, /No problems found|Nothing stood out/);
+  } finally { cleanup(root); }
+});
+
+/**
+ * Runs build.mjs with one of its Health modules swapped for a copy whose entry point throws, through a module
+ * loader hook, so the build's own fallback is what's tested. Returns what it printed.
+ */
+function buildWithBrokenHealth(root, module, fn) {
+  const dir = fs.mkdtempSync(path.join(root, '.hook-'));
+  const target = pathToFileURL(path.join(SKILL, 'scripts', 'lib', module)).href;
+  fs.writeFileSync(path.join(dir, 'hooks.mjs'), `export async function load(url, context, next) {
+  if (url === ${JSON.stringify(target)}) return { format: 'module', shortCircuit: true, source: \`export * from \${JSON.stringify(url + '?real')}; export function ${fn}() { throw new Error('boom'); }\` };
+  return next(url, context);
+}\n`);
+  fs.writeFileSync(path.join(dir, 'register.mjs'), `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(path.join(dir, 'hooks.mjs')).href)});\n`);
+  try {
+    return execFileSync(process.execPath, ['--import', pathToFileURL(path.join(dir, 'register.mjs')).href, path.join(SKILL, 'scripts', 'build.mjs'), root, '--no-claude-md'], { encoding: 'utf8', stdio: 'pipe' });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('when Health or a blueprint\'s design review fails as a whole, the map says it couldn\'t finish', () => {
+  const root = shopApp();
+  try {
+    run('scan.mjs', root);
+    buildWithBrokenHealth(root, 'health.mjs', 'buildHealth');
+    const { issues, summary } = readGraph(root).health;
+    assert.deepEqual(issues.map((i) => [i.kind, i.title]), [['check-failed', 'The “Health” check couldn’t finish']]);
+    assert.equal(summary.medium, 1);
+  } finally { cleanup(root); }
+  const plan = makeProject({});
+  try {
+    fs.cpSync(path.join(REPO, 'tests', 'fixtures', 'blueprint'), plan, { recursive: true });
+    run('plan.mjs', plan);
+    buildWithBrokenHealth(plan, 'blueprint.mjs', 'buildPlanHealth');
+    assert.deepEqual(readGraph(plan).health.issues.map((i) => [i.kind, i.title]), [['check-failed', 'The “Design review” check couldn’t finish']]);
+  } finally { cleanup(plan); }
+});
+
+test('an unfinished check can\'t be marked "not a problem": no button, and a saved dismissal doesn\'t hide it', async () => {
+  const { failedChecksIssue, withDismissed, dismissalFor } = await lib('health.mjs');
+  const issue = failedChecksIssue(['Endpoint sign-in']);
+  const dismissed = [{ id: issue.id, severity: issue.severity, locations: [] }];
+  assert.equal(dismissalFor(issue, dismissed), null);
+  assert.equal(withDismissed({ issues: [issue] }, dismissed).summary.medium, 1, 'still counted');
+  const { list } = panel({ summary: { high: 0, medium: 1, low: 0 }, issues: [issue], dismissed });
+  assert.match(list, /couldn’t finish/);
+  assert.doesNotMatch(list, /Marked as not a problem/, 'the panel ignores a saved dismissal of it');
+  assert.doesNotMatch(list, /data-hc-dismiss/);
+  // any other issue keeps its button
+  assert.match(panel({ summary: { high: 0, medium: 1, low: 0 }, issues: [{ ...issue, id: 'cors', kind: 'cors' }] }).list, /data-hc-dismiss/);
 });

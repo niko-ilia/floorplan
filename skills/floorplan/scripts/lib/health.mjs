@@ -1405,7 +1405,7 @@ function guardLabel(name, defs, lang) {
   return name;
 }
 
-export function buildHealth({ graph, scan, arch, root }) {
+export function buildHealth({ graph, scan, arch, root, onError }) {
   const issues = [];
   // Findings the owner reviewed and accepted as intended: { endpoint: 'METHOD /path' } or { issue: '<issue id>' }, each with
   // a reason and the `code` fingerprint of what was reviewed. A finding stays hidden only while its code still matches, so a
@@ -1449,870 +1449,907 @@ export function buildHealth({ graph, scan, arch, root }) {
   };
   const findings = (p) => scanByPath.get(p)?.issues || [];
 
-  // ---------- secrets in code and config ----------
-  const secretFiles = [];
-  for (const f of scan.files) {
-    const s = findings(f.path).filter((x) => x.k === 'secret');
-    if (s.length) secretFiles.push({ path: f.path, list: s });
-  }
-  // credential files (service-account JSON, .pem keys) that the scanner doesn't read as config
-  for (const f of scan.files) {
-    const base = f.path.split('/').pop();
-    if (TEST_FILE.test(f.path) || EXAMPLE_FILE.test(f.path) || /\.pub$/.test(base)) continue;
-    if (!/\.(pem|key|p12|pfx|jks|keystore)$|^id_(rsa|dsa|ecdsa|ed25519)$|service[-_]?account.*\.json$|^credentials?\.json$|firebase-adminsdk.*\.json$|^client_secret.*\.json$|-key\.json$/i.test(base)) continue;
-    let head = '';
-    try { head = readHead(path.join(root, f.path), 65536); } catch { continue; }
-    if (plainKeyIn(head) || /"private_key"\s*:\s*"-----|"client_secret"\s*:\s*"[^"]{8,}/.test(head) || /\.(p12|pfx|jks|keystore)$/i.test(base)) secretFiles.push({ path: f.path, list: [{ k: 'secret', line: 1, what: 'a credentials file (a private key that logs in as your app)', sev: 'high', hint: 'whole file' }], file: true });
-  }
-  const secretIssue = (group) => {
-    const locations = [], notes = {}, items = [];
-    const kinds = new Set(), svcs = new Set();
-    let frontend = false;
-    for (const { path: p, list, file } of group) {
-      list.sort((a, b) => a.line - b.line);
-      const it = itemFor(p);
-      if (it && !items.includes(it)) items.push(it);
-      for (const s of list) {
-        locations.push({ file: p, line: s.line });
-        kinds.add(s.what);
-        if (s.svc) svcs.add(s.svc);
-      }
-      if (isFrontend(p)) frontend = true;
-      if (it) notes[it] = (notes[it] ? notes[it] + ' · ' : '') + list.slice(0, 4).map((s) => `${file ? p.split('/').pop() : `line ${s.line}`}: ${s.name ? `${s.name}, ` : ''}${s.what.replace(/ \(.*\)$/, '')} (${s.hint})`).join(' · ') + (list.length > 4 ? ` · +${list.length - 4} more` : '');
-    }
-    const n = locations.length;
-    const sev = group.some((g) => g.list.some((s) => s.sev === 'high')) ? 'high' : 'medium';
-    const one = group.length === 1 ? group[0].path : null;
-    const kindText = kinds.size === 1 ? [...kinds][0].replace(/ \(.*\)$/, '') : 'passwords or keys';
-    return {
-      id: 'secret:' + (one || group.map((g) => g.path).join('|')),
-      kind: 'secret', severity: sev,
-      title: n === 1 ? `A secret key is written into ${one ? one.split('/').pop() : `${group.length} more files`}` : `${n} passwords or keys are written into ${one ? one.split('/').pop() : `${group.length} more files`}`,
-      detail: `${one ? `${nameOf(one)} (${one})` : plural(group.length, 'file')} contains ${n === 1 ? kindText : `${n} secrets (${kindText})`}. Anyone who can see the code can use ${n === 1 ? 'it' : 'them'} to get into ${svcs.size ? [...svcs].slice(0, 4).join(', ') : 'the services they unlock'} as you${frontend ? ', and this code is sent to every visitor’s browser' : ''}. Treat ${n === 1 ? 'it' : 'them'} as leaked: move ${n === 1 ? 'it' : 'them'} out of the code and replace ${n === 1 ? 'it with a new one' : 'them with new ones'}.`,
-      items, notes, locations,
-      fix: [
-        `Security fix: hard-coded secrets. Do not print, echo or repeat any secret value in your replies, commits or logs.`,
-        ``,
-        `These lines contain ${n === 1 ? 'a secret' : 'secrets'} written directly in the code:`,
-        ...group.flatMap(({ path: p, list, file }) => list.map((s) => `- ${p}${file ? ' (the whole file)' : `:${s.line}`}: ${s.name ? `${s.name} — ` : ''}${s.what.replace(/ \(.*\)$/, '')}`)),
-        ``,
-        `For each one:`,
-        `1. Replace the literal with an environment variable lookup (${group.some((g) => /\.py$/.test(g.path)) ? `os.environ["NAME"] in Python` : ''}${group.some((g) => /\.py$/.test(g.path)) && group.some((g) => /\.[jt]sx?$/.test(g.path)) ? ', ' : ''}${group.some((g) => /\.[jt]sx?$/.test(g.path)) ? 'process.env.NAME in JavaScript/TypeScript' : ''}${!group.some((g) => /\.(py|[jt]sx?)$/.test(g.path)) ? 'or a secret manager reference' : ''}), using a clear variable name. If the app can't run without it, fail with a clear error when it is missing instead of falling back to a hard-coded value.`,
-        `2. Add each variable name (with an empty value, never the real one) to .env.example, and make sure .env is listed in .gitignore.`,
-        frontend ? `3. This is frontend code that ships to the browser. Move the call that needs the secret to a server-side route or function so the key never reaches visitors.` : `3. Update any deployment config (Docker, Cloud Run, Vercel, etc.) so the variable is set in production.`,
-        group.some((g) => g.file) ? `4. Remove the credentials file from the repository (git rm --cached), add its name to .gitignore, and load it from a path given by an environment variable.` : `4. Run the app or its tests to confirm it still starts with the variables set.`,
-        ``,
-        `Then give me a short checklist (without the values) of which services these keys belong to, so I can rotate each one: create a new key in that service's dashboard, put it in my environment, and revoke the old one. Because the old values are in git history, assume they are compromised.`,
-      ].join('\n'),
-    };
-  };
-  secretFiles.sort((a, b) => b.list.length - a.list.length);
-  const MAX_SECRET_ISSUES = 8;
-  secretFiles.slice(0, MAX_SECRET_ISSUES).forEach((g) => issues.push(secretIssue([g])));
-  if (secretFiles.length > MAX_SECRET_ISSUES) issues.push(secretIssue(secretFiles.slice(MAX_SECRET_ISSUES)));
-
-  // ---------- .env files that are (or will be) committed ----------
-  for (const f of scan.files) {
-    const base = f.path.split('/').pop();
-    if (!/^\.env(\.[\w.-]+)?$/i.test(base) || /example|sample|template|dist|defaults?|schema|test/i.test(base)) continue;
-    let src = '';
-    try { src = readHead(path.join(root, f.path), 262144); } catch { continue; }
-    const secretVars = [];
-    src.split('\n').forEach((t, i) => {
-      const m = /^\s*(?:export\s+)?([A-Za-z_][\w.]*)\s*=\s*["']?([^"'#\s]*)/.exec(t);
-      if (!m || !m[2]) return;
-      const n = snake(m[1]);
-      const known = FORMATS.some((fm) => { fm.re.lastIndex = 0; const hit = fm.re.test(m[2]); fm.re.lastIndex = 0; return hit; });
-      if (known || (SECRET_NAME.test(n) && !PUBLIC_NAME.test(n) && valueLooksReal(m[2], n)) || (/url|uri|dsn/i.test(n) && /:\/\/[^:\s\/]{1,200}:[^@\s]{1,200}@/.test(m[2]))) secretVars.push({ name: m[1], line: i + 1 });
-    });
-    if (!secretVars.length) continue;
-    const repoAbs = f.repo ? path.join(root, f.repo) : root;
-    const relInRepo = f.repo ? f.path.slice(f.repo.length + 1) : f.path;
-    const tracked = !!git(repoAbs, ['ls-files', '--', relInRepo]);
-    const it = itemFor(f.path);
-    issues.push({
-      id: 'env-file:' + f.path, kind: 'env-file', severity: tracked ? 'high' : 'medium',
-      title: tracked ? 'Your private settings file is saved in git' : 'Your private settings file isn’t hidden from git',
-      detail: tracked
-        ? `${f.path} holds ${plural(secretVars.length, 'password or key', 'passwords and keys')} and is committed, so everyone with access to the code (and its history) can read them. This file is meant to stay on your computer only.`
-        : `${f.path} holds ${plural(secretVars.length, 'password or key', 'passwords and keys')} and isn’t listed in .gitignore, so the next commit will upload it with your code.`,
-      items: it ? [it] : [], notes: it ? { [it]: `${f.path}: ${secretVars.slice(0, 6).map((v) => v.name).join(', ')}${secretVars.length > 6 ? '…' : ''}` } : {},
-      locations: secretVars.map((v) => ({ file: f.path, line: v.line })),
-      fix: [
-        `Security fix: ${f.path} contains secrets and ${tracked ? 'is committed to git' : 'is not ignored by git'}. Do not print or repeat any value from it.`,
-        ``,
-        `1. Add ${base} (and .env*.local) to ${f.repo ? f.repo + '/' : ''}.gitignore, keeping .env.example tracked.`,
-        tracked ? `2. Stop tracking it without deleting my local copy: git rm --cached "${relInRepo}" (run inside ${f.repo || 'the repo'}), then commit.` : `2. Confirm with git status that the file no longer shows up as a new file.`,
-        `3. Create or update .env.example next to it with the same variable names and empty values: ${secretVars.map((v) => v.name).join(', ')}.`,
-        tracked ? `4. Give me a checklist (names only, no values) of which keys I need to rotate in each service's dashboard, since they are in git history. Mention that removing them from history needs a tool like git filter-repo, and ask before doing that.` : `4. Tell me which deployment settings need these variables.`,
-      ].join('\n'),
-    });
-  }
-
-  // ---------- secret keys in variables the browser gets (NEXT_PUBLIC_, VITE_ …) ----------
+  // Each check runs on its own: one that hits an error is listed as unfinished, and the others still count.
+  const failed = []; // [check, label]
+  const runCheck = (check, label, fn) => { try { fn(); } catch (e) { failed.push([check, label]); onError?.(label, e); } };
+  // shared between checks
+  let usesSupabase = false;
   const live = (p) => !TEST_FILE.test(p) && !EXAMPLE_FILE.test(p);
-  const publicVars = new Map(); // name -> { svc, refs: [{file, line}], defs: [{file, line}] }
-  const publicVar = (name) => { if (!publicVars.has(name)) publicVars.set(name, { name, svc: leakyPublicVar(name), refs: [], defs: [] }); return publicVars.get(name); };
-  for (const f of scan.files) if (live(f.path)) for (const x of findings(f.path)) if (x.k === 'public-env') publicVar(x.name).refs.push({ file: f.path, line: x.line });
-  for (const f of scan.files) {
-    const base = f.path.split('/').pop();
-    if (!/^\.env(\.[\w.-]+)?$/i.test(base) || /example|sample|template|dist|schema/i.test(base) || !live(f.path)) continue;
-    let src = '';
-    try { src = readHead(path.join(root, f.path), 262144); } catch { continue; }
-    src.split('\n').forEach((t, i) => {
-      const m = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*["']?([^"'#\s]*)/.exec(t);
-      if (!m || !m[2] || leakyPublicVar(m[1]) === null) return;
-      // VITE_ADMIN_PASSWORD=$2b$12$… is a hash (or ciphertext), not the password
-      if (protectedValue(m[2], m[1])) publicVar(m[1]).protected = true;
-      else if (!PLACEHOLDER.test(m[2]) && !/^\$/.test(m[2])) publicVar(m[1]).defs.push({ file: f.path, line: i + 1 });
-    });
-  }
-  for (const [name, v] of publicVars) if (v.protected && !v.defs.length) publicVars.delete(name);
-  if (publicVars.size) {
-    const vars = [...publicVars.values()];
-    const browserSide = (p) => isFrontend(p) || /\.(jsx|tsx|vue|svelte|astro)$/.test(p);
-    const sev = vars.some((v) => CLIENT_ONLY_PREFIX.test(v.name) || v.refs.some((r) => browserSide(r.file))) ? 'high' : 'medium';
-    const svcs = [...new Set(vars.map((v) => v.svc).filter(Boolean))];
-    const locations = vars.flatMap((v) => [...v.defs, ...v.refs]);
-    const items = [], notes = {};
-    for (const v of vars) for (const loc of [...v.refs, ...v.defs]) {
-      const it = itemFor(loc.file);
-      if (!it) continue;
-      if (!items.includes(it)) items.push(it);
-      const note = `line ${loc.line}: ${v.name}`;
-      if (!(notes[it] || '').includes(note)) notes[it] = (notes[it] ? notes[it] + ' · ' : '') + note;
-    }
-    const names = vars.map((v) => v.name);
-    issues.push({
-      id: 'public-env', kind: 'public-env-secret', severity: sev,
-      title: vars.length === 1 ? `${names[0]} is sent to every visitor’s browser` : `${vars.length} secret keys are sent to every visitor’s browser`,
-      detail: `Settings whose names start with NEXT_PUBLIC_, VITE_ and the like are copied into the code your site sends to every visitor, where anyone can read them in their browser’s developer tools. ${vars.length === 1 ? `${names[0]} looks like a secret key` : `${names.slice(0, 4).join(', ')}${vars.length > 4 ? '…' : ''} look like secret keys`}${svcs.length ? ` (for ${svcs.slice(0, 4).join(', ')})` : ''}, so anyone could use ${vars.length === 1 ? 'it' : 'them'} as you: run up your bill, send messages as you, or reach your data.${sev === 'medium' ? ' Right now only server code seems to read it, so it may not have reached a browser yet, but the name invites that.' : ''}`,
-      items, notes, locations,
-      fix: [
-        `Security fix: secret keys in public environment variables (the browser gets every variable with these prefixes). Do not print, echo or repeat any key value.`,
-        ``,
-        ...vars.map((v) => `- ${v.name}${v.svc ? ` (${v.svc})` : ''}: ${[...v.defs.map((d) => `set in ${d.file}:${d.line}`), ...v.refs.map((r) => `used in ${r.file}:${r.line}`)].slice(0, 6).join(', ')}`),
-        ``,
-        `For each one:`,
-        `1. Rename it without the public prefix (for example OPENAI_API_KEY instead of VITE_OPENAI_API_KEY) in the .env files, .env.example and the hosting settings.`,
-        `2. Move every place that uses it into server-side code (a Next.js route handler or server action, a Supabase Edge Function, a serverless function or the existing backend) and have the frontend call that instead, so the key never reaches the browser.`,
-        vars.some((v) => v.svc === 'Supabase') ? `3. For the Supabase service-role key: browser code should use the anon key and rely on row-level security; only server code may use the service-role key.` : `3. Keep the frontend working the same way, and run the app to check.`,
-        ``,
-        `Then give me a checklist (names only, no values) of the keys to rotate in each service's dashboard: anyone who loaded the site may have copied them.`,
-      ].join('\n'),
-    });
-  }
-
-  // ---------- Supabase tables anyone can read and change ----------
-  const usesSupabase = scan.files.some((f) => /(^|\/)supabase\/(migrations\/|config\.toml$|functions\/)/.test(f.path) || findings(f.path).some((x) => x.k === 'uses-supabase'));
   let supabaseTables = 0; // for "What was checked"
-  if (usesSupabase) {
-    const byRepo = new Map(); // repo -> [file, …] in path order (migrations are named by timestamp)
-    for (const f of scan.files) if (f.lang === 'sql' && live(f.path) && findings(f.path).some((x) => x.k.startsWith('sql-'))) { const k = f.repo ?? ''; if (!byRepo.has(k)) byRepo.set(k, []); byRepo.get(k).push(f.path); }
-    for (const [repo, sqlFiles] of byRepo) {
-      const tables = new Map(); // table -> { file, line, rls, off }
-      const policies = [];
-      for (const p of sqlFiles.sort()) for (const x of findings(p)) {
-        const t = tables.get(x.table);
-        if (x.k === 'sql-table' && !t) tables.set(x.table, { file: p, line: x.line, rls: null });
-        else if (x.k === 'sql-rls' && t) { t.rls = x.on; t.off = x.on ? null : { file: p, line: x.line }; t.dyn = null; }
-        // switched on (or off) for tables the migration doesn't name: each table it may cover becomes "can't tell"
-        else if (x.k === 'sql-rls-dynamic') { for (const u of tables.values()) if (x.on ? u.rls !== true : u.rls === true) { u.rls = 'unsure'; u.dyn = { file: p, line: x.line, on: x.on }; } }
-        else if (x.k === 'sql-rename' && t) { tables.delete(x.table); tables.set(x.to, t); for (const pol of policies) if (pol.table === x.table) pol.table = x.to; }
-        else if (x.k === 'sql-drop') tables.delete(x.table);
-        else if (x.k === 'sql-open-policy') policies.push({ ...x, file: p });
-      }
-      const short = (t) => t.replace(/^public\./, '');
-      const open = [...tables.entries()].filter(([name, t]) => name.startsWith('public.') && t.rls !== true && t.rls !== 'unsure');
-      const unsure = [...tables.entries()].filter(([name, t]) => name.startsWith('public.') && t.rls === 'unsure');
-      supabaseTables += [...tables.keys()].filter((name) => name.startsWith('public.')).length;
-      if (open.length) {
-        const items = [], notes = {};
-        for (const [name, t] of open) {
-          const it = itemFor(t.file);
-          if (!it) continue;
-          if (!items.includes(it)) items.push(it);
-          notes[it] = (notes[it] ? notes[it] + ' · ' : '') + `line ${t.line}: ${short(name)} (row-level security ${t.off ? 'switched off' : 'never switched on'})`;
-        }
-        const list = open.map(([name]) => short(name));
-        issues.push({
-          id: 'rls:' + repo, kind: 'database-rules', severity: 'high',
-          title: open.length === 1 ? `Anyone can read and change your ${list[0]} table` : `Anyone can read and change ${open.length} of your database tables`,
-          detail: `Your app talks to Supabase with a public key that every visitor’s browser has. Row-level security is what stops one person from reading or changing someone else’s rows, and it’s off for ${open.length === 1 ? `the ${list[0]} table` : `${list.slice(0, 6).join(', ')}${list.length > 6 ? ` and ${list.length - 6} more` : ''}`}. Without it, anyone can use that key to read, change or delete every row${open.length === 1 ? '' : ' in them'}. If your app only reaches the database from its own server, the risk is lower, but switching it on is still the safe default.`,
-          items, notes,
-          locations: open.map(([, t]) => t.off || { file: t.file, line: t.line }),
-          fix: [
-            `Security fix: Supabase tables without row-level security (RLS). Do not print any keys.`,
-            ``,
-            `Anyone with the app's public (anon) key can read and change these tables:`,
-            ...open.map(([name, t]) => `- ${name}: created in ${t.file}:${t.line}${t.off ? `, row-level security switched off in ${t.off.file}:${t.off.line}` : ''}`),
-            ``,
-            `1. Read how the app uses each table: which pages read or write it, and whether rows belong to a user (for example a user_id column that should match auth.uid()).`,
-            `2. Write one new migration (don't edit the old ones) that runs \`alter table <table> enable row level security;\` for each table, plus policies so the app keeps working: usually signed-in users can read and change only their own rows (\`using (auth.uid() = user_id)\`), and tables meant to be public get a read-only policy. Server code that uses the service-role key isn't affected by these rules.`,
-            `3. Explain the policies to me in plain words before applying anything, and don't loosen any existing policy.`,
-            `4. Tell me how to apply the migration (for example \`supabase db push\`) and how to check, while signed out, that I can't read other people's rows.`,
-          ].join('\n'),
-        });
-      }
-      if (unsure.length) {
-        const items = [], notes = {};
-        for (const [name, t] of unsure) {
-          const it = itemFor(t.dyn.file);
-          if (!it) continue;
-          if (!items.includes(it)) items.push(it);
-          const note = `line ${t.dyn.line}: row-level security switched ${t.dyn.on ? 'on' : 'off'} for tables this migration doesn’t name`;
-          if (!(notes[it] || '').includes(note)) notes[it] = (notes[it] ? notes[it] + ' · ' : '') + note;
-        }
-        const list = unsure.map(([name]) => short(name));
-        const where = [...new Map(unsure.map(([, t]) => [`${t.dyn.file}:${t.dyn.line}`, t.dyn])).values()];
-        issues.push({
-          id: 'rls-unsure:' + repo, kind: 'database-rules', severity: 'medium',
-          title: unsure.length === 1 ? `Floorplan can’t tell whether your ${list[0]} table is protected` : `Floorplan can’t tell whether ${unsure.length} of your database tables are protected`,
-          detail: `A migration (${where[0].file.split('/').pop()}, line ${where[0].line}) switches row-level security ${unsure[0][1].dyn.on ? 'on' : 'off'} with SQL it puts together as it runs, so Floorplan can’t see which tables it covers. If ${unsure.length === 1 ? `the ${list[0]} table` : `any of ${list.slice(0, 6).join(', ')}${list.length > 6 ? ` or ${list.length - 6} more` : ''}`} ends up without it, anyone with your app’s public key could read or change every row there. Worth checking once in the Supabase dashboard, where a table without it is marked “RLS disabled”.`,
-          items, notes,
-          locations: where.map((w) => ({ file: w.file, line: w.line })),
-          fix: [
-            `Security check: Supabase tables whose row-level security (RLS) is set by dynamic SQL. Do not print any keys.`,
-            ``,
-            `Row-level security is switched on or off with SQL built at run time here:`,
-            ...where.map((w) => `- ${w.file}:${w.line}`),
-            ``,
-            `Check whether that covers each of these tables:`,
-            ...unsure.map(([name, t]) => `- ${name}: created in ${t.file}:${t.line}`),
-            ``,
-            `1. Read the migration and tell me in plain words which tables it switches row-level security on for.`,
-            `2. For any table it misses, write one new migration (don't edit the old ones) that runs \`alter table <table> enable row level security;\` plus policies so the app keeps working (usually \`using (auth.uid() = user_id)\` for rows that belong to a user). Show me before applying anything.`,
-            `3. Tell me how to check, while signed out, that I can't read other people's rows.`,
-          ].join('\n'),
-        });
-      }
-      const loose = policies.filter((pol) => tables.get(pol.table)?.rls === true);
-      if (loose.length) {
-        const verb = (cmd) => ({ insert: 'add', update: 'change', delete: 'delete' }[cmd] || 'add, change and delete');
-        const rowsOf = (cmd, t) => `${verb(cmd)} rows ${{ insert: 'to', delete: 'from' }[cmd] || 'in'} ${t}`;
-        const items = [], notes = {};
-        for (const pol of loose) {
-          const it = itemFor(pol.file);
-          if (!it) continue;
-          if (!items.includes(it)) items.push(it);
-          notes[it] = (notes[it] ? notes[it] + ' · ' : '') + `line ${pol.line}: “${pol.policy}” lets anyone ${rowsOf(pol.cmd, short(pol.table))}`;
-        }
-        issues.push({
-          id: 'open-policy:' + repo, kind: 'database-rules', severity: 'medium',
-          title: loose.length === 1 ? `A database rule lets anyone change your ${short(loose[0].table)} table` : `${loose.length} database rules let anyone change your data`,
-          detail: `${loose.length === 1 ? `The rule “${loose[0].policy}” lets anyone` : `These rules let anyone`}${loose.some((pol) => pol.signedOut) ? ', even people who aren’t signed in,' : ''} ${loose.length === 1 ? rowsOf(loose[0].cmd, short(loose[0].table)) : `add, change or delete rows in ${[...new Set(loose.map((pol) => short(pol.table)))].slice(0, 5).join(', ')}`}. If a table is a public form (like a waitlist or contact form), letting anyone add rows is fine; otherwise limit it to signed-in users and their own rows.`,
-          items, notes,
-          locations: loose.map((pol) => ({ file: pol.file, line: pol.line })),
-          fix: [
-            `Security review: Supabase row-level security policies that allow anyone to change data (\`using (true)\` / \`with check (true)\` for anon or public):`,
-            ...loose.map((pol) => `- “${pol.policy}” on ${pol.table} (for ${pol.cmd}) — ${pol.file}:${pol.line}`),
-            ``,
-            `For each one, tell me in plain words what it allows and whether the app needs that. If the table isn't meant to be public, replace \`true\` with a check such as \`auth.uid() = user_id\`, limited to authenticated users, in a new migration. If it's a public form, keep adding rows open but make sure nobody can read, change or delete other people's rows. Show me the change before applying it.`,
-          ].join('\n'),
-        });
-      }
-    }
-  }
-
-  // ---------- Firebase security rules that let anyone in ----------
-  const today = new Date();
-  const longDate = (d) => d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'long', day: 'numeric', year: 'numeric' });
   const firebaseFiles = []; // rules files read, for "What was checked"
-  for (const f of scan.files) {
-    const base = f.path.split('/').pop();
-    if (!live(f.path) || !(/\.rules$/i.test(base) || /^database(\.[\w-]+)?\.rules\.json$/i.test(base))) continue;
-    let src = '';
-    try { src = readHead(path.join(root, f.path), 262144); } catch { continue; }
-    const rtdb = /\.json$/i.test(base);
-    const service = rtdb ? 'Realtime Database' : /service\s+firebase\.storage/.test(src) ? 'Storage' : /service\s+cloud\.firestore/.test(src) ? 'Firestore' : null;
-    if (!service) continue;
-    firebaseFiles.push(f.path);
-    const rules = rtdb ? firebaseRtdbRules(src, today) : firebaseRules(src, today);
-    // the whole database, or (Firestore and Storage) any change beyond adding new records to one place
-    const severe = (r) => r.wide || (!rtdb && !r.createOnly);
-    const writes = rules.filter((r) => r.write && r.open !== 'expired' && severe(r));
-    const deepWrites = rules.filter((r) => r.write && r.open === 'always' && !severe(r));
-    const reads = rules.filter((r) => r.read && !r.write && r.open !== 'expired' && r.wide);
-    const until = rules.find((r) => r.open === 'until');
-    const expired = rules.find((r) => r.open === 'expired');
-    if (!writes.length && !deepWrites.length && !reads.length && !expired) continue;
-    const files = service === 'Storage';
-    const what = files ? 'files' : 'data';
-    const deploy = { Firestore: 'firestore:rules', Storage: 'storage', 'Realtime Database': 'database' }[service];
-    const shown = [...writes, ...deepWrites, ...reads, ...(expired ? [expired] : [])];
-    let title, detail, severity;
-    if (until && writes.length) {
-      severity = 'high';
-      title = `Your Firebase ${service} is open to anyone until ${longDate(until.until)}`;
-      detail = `${base} still has Firebase’s “test mode” rules: anyone can read and change ${files ? 'every file' : 'everything'} until ${longDate(until.until)}, without signing in or using your app. After that date every request is refused and the app stops working, so replace them with real rules rather than moving the date.`;
-    } else if (writes.length) {
-      severity = 'high';
-      title = files ? 'Anyone can upload, replace or delete your Firebase files' : `Anyone can change or delete your Firebase ${service} data`;
-      detail = `A rule in ${base} (line ${writes[0].line}, at ${writes[0].where}) lets anyone, signed in or not, ${files ? 'upload, replace or delete files' : 'add, change or delete data'}. Your app’s Firebase settings are in every visitor’s browser, so anyone can use them to reach your ${service} directly, without going through your app.`;
-    } else if (deepWrites.length || reads.length) {
-      severity = 'medium';
-      title = reads.length && !deepWrites.length ? `Anyone can read everything in your Firebase ${service}` : `Anyone can change part of your Firebase ${service}`;
-      detail = [
-        reads.length ? `A rule in ${base} (line ${reads[0].line}) lets anyone read every ${files ? 'file' : 'record'}, including data that may belong to your users. If everything there is meant to be public, that’s fine; otherwise it needs a sign-in check.` : '',
-        deepWrites.length ? `A rule in ${base} (line ${deepWrites[0].line}) lets anyone ${deepWrites[0].createOnly ? 'add to' : 'change'} ${deepWrites[0].where} without signing in. If that’s a public form (like a waitlist or contact form), that can be fine; otherwise it needs a sign-in check.` : '',
-      ].filter(Boolean).join(' ');
-    } else {
-      severity = 'medium';
-      title = `Your Firebase ${service} test-mode rules ran out on ${longDate(expired.until)}`;
-      detail = `${base} has Firebase’s “test mode” rules, which stopped allowing access on ${longDate(expired.until)}. Every read and write is now refused, so the parts of the app that use ${service} won’t work. Replace them with real rules instead of moving the date, which would open everything to anyone again.`;
-    }
-    const it = itemFor(f.path);
-    issues.push({
-      id: 'firebase-rules:' + f.path, kind: 'database-rules', severity, title, detail,
-      items: it ? [it] : [], notes: it ? { [it]: shown.slice(0, 4).map((r) => `line ${r.line}: ${r.text}`).join(' · ') } : {},
-      locations: shown.map((r) => ({ file: f.path, line: r.line })),
-      fix: [
-        `Security fix: Firebase ${service} security rules in ${f.path}.`,
-        ``,
-        `These rules let anyone in (or have expired):`,
-        ...shown.map((r) => `- line ${r.line}: ${r.text}`),
-        ``,
-        `1. Read how the app uses each ${rtdb ? 'path' : files ? 'storage folder' : 'collection'}: what each screen reads and writes, and which data belongs to a user (for example ${files ? 'files under a folder named after the user’s uid' : 'documents keyed by the user’s uid, or with an ownerId field'}).`,
-        `2. Rewrite the rules so signed-in users can only read and write their own ${what} (${rtdb ? 'auth != null && auth.uid === $uid' : files ? 'request.auth != null && request.auth.uid == userId' : 'request.auth != null && request.auth.uid == resource.data.ownerId'}), public content is read-only, and everything else is denied. Don't use test-mode dates.`,
-        `3. Explain the new rules to me in plain words and wait for my OK.`,
-        `4. Then deploy them with \`firebase deploy --only ${deploy}\` and check them in the Firebase console's Rules Playground (or the emulator): a signed-out user shouldn't be able to read or change anything private.`,
-      ].join('\n'),
-    });
-  }
-
-  // ---------- Stripe webhooks that don't check Stripe's signature ----------
   const stripeFiles = new Map(); // file -> finding
-  for (const f of scan.files) if (live(f.path)) { const x = findings(f.path).find((y) => y.k === 'stripe-unsigned'); if (x) stripeFiles.set(f.path, x); }
-  for (const [file, x] of stripeFiles) {
-    const routesHere = graph.routes.map((r, i) => ({ r, i })).filter(({ r }) => r.f === file && r.m !== 'GET');
-    const it = itemFor(file);
-    const items = [...(it ? [it] : []), ...routesHere.map(({ i }) => 'r:' + i)];
-    const fixSteps = STRIPE_FIX[stripeStack(file)];
-    issues.push({
-      id: 'stripe-webhook:' + file, kind: 'stripe-webhook', severity: 'high',
-      title: `Anyone could fake a Stripe payment in ${nameOf(file)}`,
-      detail: `${file.split('/').pop()} acts on Stripe events (like “${x.events[0]}”) without checking Stripe’s signature, so anyone who finds the address can send a fake “payment succeeded” message and get orders, credits or a subscription for free. Stripe signs every real event; checking that signature takes a few lines.`,
-      items, notes: Object.fromEntries(items.map((id) => [id, id.startsWith('r:') ? 'Receives Stripe events without checking they’re real' : `line ${x.line}: handles ${x.events.join(', ')} without checking Stripe’s signature`])),
-      locations: [{ file, line: x.line }],
-      fix: [
-        `Security fix in ${file}: verify Stripe webhook signatures before acting on any event. Do not print any secret values.`,
-        ``,
-        `It handles ${x.events.join(', ')} (line ${x.line}) without calling ${fixSteps.verify}.`,
-        ``,
-        ...fixSteps.steps,
-        `3. Use only the verified event from then on, and handle each event once even if Stripe sends it again.`,
-        fixSteps.secret,
-      ].join('\n'),
-    });
-  }
-
-  // ---------- servers that let any website call them (CORS) ----------
   const cors = [];
-  for (const f of scan.files) if (live(f.path)) for (const x of findings(f.path)) if (x.k === 'cors-any') cors.push({ file: f.path, ...x });
-  if (cors.length) {
-    const cred = cors.filter((c) => c.credentials);
-    const filesC = [...new Set(cors.map((c) => c.file))];
-    const items = [], notes = {};
-    for (const c of cors) {
-      const it = itemFor(c.file);
-      if (!it) continue;
-      if (!items.includes(it)) items.push(it);
-      notes[it] = (notes[it] ? notes[it] + ' · ' : '') + `line ${c.line}: ${c.how}${c.credentials ? ', with login cookies' : ''}`;
-    }
-    issues.push({
-      id: 'cors', kind: 'cors', severity: cred.length ? 'medium' : 'low',
-      title: cred.length ? 'Any website could act as your signed-in users' : 'Any website can call your server from a visitor’s browser',
-      detail: cred.length
-        ? `${cred[0].file.split('/').pop()} lets any website call this server from a visitor’s browser and send along their login cookies. So a site a signed-in user happens to visit could quietly read their data or act as them. Allow only your own app’s address instead.`
-        : `${filesC.length === 1 ? filesC[0].split('/').pop() : `${filesC.length} files`} tell browsers that any website may call this server. That’s fine for a public API that doesn’t use login cookies (for example one that checks a token in the Authorization header); otherwise, allow only your own app’s address.`,
-      items, notes,
-      locations: cors.map((c) => ({ file: c.file, line: c.line })),
-      fix: [
-        `Security review: CORS settings that allow every website:`,
-        ...cors.map((c) => `- ${c.file}:${c.line}: ${c.how}${c.credentials ? ' (with credentials)' : ''}`),
-        ``,
-        `First tell me in plain words whether this server uses login cookies or sessions, and which websites legitimately call it. Then replace the allow-everything setting with an explicit list of allowed origins read from an environment variable (for example ALLOWED_ORIGINS=https://myapp.com,http://localhost:3000). Keep credentials only if the app logs in with cookies, and never combine them with "*" or with echoing back whatever origin asks. Show me the change before making it, and change nothing else.`,
-      ].join('\n'),
-    });
-  }
-
-  // ---------- endpoints anyone can call ----------
-  const routeFinding = new Map(); // `${file}|${line}|${method}` -> finding
-  // ASP.NET Core facts that span files: projects, mounted and inherited access, handler checks, base classes
-  const cs = csBuildContext(scan, findings);
-  const globalGuards = new Map(); // repo -> [{framework, name, file}]
-  const guardDefs = new Map();    // name -> [{ file, wrapper }]
-  for (const f of scan.files) for (const x of findings(f.path)) {
-    if (x.k === 'route') routeFinding.set(`${f.path}|${x.line}|${x.method}`, x);
-    // app-wide checks count only from the app itself, not from scripts or tests that spin up their own
-    if (x.k === 'global-guard' && !TEST_FILE.test(f.path) && !/(^|\/)(scripts?|tools|bin|examples?)\//.test(f.path) && !(fileByPath.has(f.path) && kinds(fileByPath.get(f.path).n).some((k) => NOT_USED_KINDS.has(k)))) { const k = f.repo ?? ''; if (!globalGuards.has(k)) globalGuards.set(k, []); globalGuards.get(k).push({ ...x, file: f.path }); }
-    if (x.k === 'guard-def' && !TEST_FILE.test(f.path)) { if (!guardDefs.has(x.name)) guardDefs.set(x.name, []); guardDefs.get(x.name).push({ file: f.path, wrapper: !!x.wrapper, ...(x.base ? { base: true } : {}) }); }
-  }
-  const verifiedHelpers = new Map();
-  for (const f of scan.files) {
-    if (TEST_FILE.test(f.path)) continue;
-    for (const x of findings(f.path)) {
-      if (x.k !== 'py-verified-helper') continue;
-      const repo = f.repo ?? '';
-      if (!verifiedHelpers.has(repo)) verifiedHelpers.set(repo, new Map());
-      const byName = verifiedHelpers.get(repo);
-      if (!byName.has(x.name)) byName.set(x.name, []);
-      byName.get(x.name).push(f.path);
-    }
-  }
-  const routeImports = new Map();
-  const helperImported = (file, helper, name) => {
-    if (file === helper) return true;
-    let src = routeImports.get(file);
-    if (src === undefined) {
-      try { src = fs.readFileSync(path.join(root, file), 'utf8'); }
-      catch { src = ''; }
-      routeImports.set(file, src);
-    }
-    const moduleName = helper.replace(/\.py$/, '').replace(/\//g, '.');
-    const mod = moduleName.replaceAll('.', '\\.');
-    return new RegExp('^\\s*from\\s+' + mod + '\\s+import\\s+[^\\n]*\\b' + name + '\\b', 'm').test(src);
-  };
-  const depGuards = pyDependencyGuards(scan.files.filter((f) => !TEST_FILE.test(f.path)), findings);
-  for (const [repo, { aliases }] of depGuards) for (const [name, file] of aliases) {
-    if (!guardDefs.has(name)) guardDefs.set(name, []);
-    guardDefs.get(name).push({ file, alias: true, repo });
-  }
-  // a sign-in check applied where the route's router is mounted: app.use('/admin', requireStaff, adminRouter),
-  // or app.include_router(admin.router, dependencies=[Depends(require_admin)]) (a database session isn't one)
-  // In JavaScript that includes app.use('/api/*', auth) and router.use(requireAuth) above a mounted router, judged
-  // like app-wide middleware since they cover every route behind them (app.use('/api', cors()) isn't one), and a
-  // route served at two paths (mounted twice, or under /api and outside it) is open if either is.
-  const isPy = (r) => scanByPath.get(r.file)?.lang === 'python';
-  const mountCheck = (r) => r.framework !== 'laravel' && r.mountMw?.find(isPy(r) ? isGuardDep : isUseGuard);
-  const mountGuard = new Map((scan.routes || []).filter(mountCheck).map((r) => [`${r.file}|${r.line}|${r.method}`, mountCheck(r)]));
-  for (const r of scan.routes || []) if (!isPy(r) && !mountCheck(r)) mountGuard.delete(`${r.file}|${r.line}|${r.method}`);
-  // Laravel: the route's own middleware and its groups' (through the app's aliases and groups), then the
-  // controller's middleware, a form request that checks the user, or a check inside the method
-  const lvConfig = new Map(); // repo -> { aliases, groups }
-  const formRequests = new Set();
-  for (const f of scan.files) for (const x of findings(f.path)) {
-    if (x.k === 'php-form-request') formRequests.add(String(x.cls).toLowerCase());
-    if (x.k !== 'laravel-mw') continue;
-    const k = f.repo ?? '';
-    const c = lvConfig.get(k) || { aliases: {}, groups: {} };
-    Object.assign(c.aliases, x.aliases);
-    for (const [g, list] of Object.entries(x.groups || {})) c.groups[g] = [...(c.groups[g] || []), ...list];
-    lvConfig.set(k, c);
-  }
-  // a controller file's own middleware and its methods' facts, gathered once per file rather than once per route
-  const factsOf = new Map();
-  const phpFacts = (file) => {
-    if (!factsOf.has(file)) {
-      const fns = new Map();
-      let ctrlMw = null;
-      for (const x of findings(file)) {
-        if (x.k === 'php-ctrl-mw' && !ctrlMw) ctrlMw = x;
-        else if (x.k === 'php-fn' && !fns.has(x.fn.toLowerCase())) fns.set(x.fn.toLowerCase(), x);
-      }
-      factsOf.set(file, { ctrlMw, fns });
-    }
-    return factsOf.get(file);
-  };
-  const laravelFinding = (r) => {
-    const { aliases, groups } = lvConfig.get(scanByPath.get(r.file)?.repo ?? '') || { aliases: {}, groups: {} };
-    const expand = (n, depth = 0) => { const g = groups[n.split(':')[0]]; return g && depth < 6 ? g.flatMap((x) => expand(x, depth + 1)) : [n]; };
-    const rec = { k: 'route', line: r.line, method: r.method, fn: r.action?.fn || null, ...(r.defFile ? { defFile: r.defFile, defLine: r.defLine } : {}) };
-    const names = [...(r.mw || []), ...(r.mountMw || [])].flatMap((n) => expand(n));
-    if (names.some((n) => n.split(':')[0] === 'guest')) return { ...rec, guest: true }; // for people who aren't signed in: sign-in pages
-    const mw = names.find((n) => laravelGuard(n, aliases));
-    if (mw) return { ...rec, guard: mw.split(':')[0], via: 'middleware' };
-    const fn = r.action?.fn;
-    const own = phpFacts(r.file);
-    const ctrl = own.ctrlMw?.items.filter((i) => (!i.only || i.only.includes(fn)) && !(i.except || []).includes(fn)).flatMap((i) => expand(i.name)).find((n) => laravelGuard(n, aliases));
-    if (ctrl) return { ...rec, guard: ctrl.split(':')[0], via: 'controller' };
-    const method = fn && own.fns.get(fn.toLowerCase());
-    const request = method?.takes?.find((t) => formRequests.has(t.toLowerCase()));
-    if (request) return { ...rec, guard: request.split('\\').pop(), via: 'form request' };
-    if (method?.checked) return { ...rec, via: 'inline' };
-    // a closure that only redirects or answers something fixed, or a plain page: nothing to protect
-    return r.quiet ? { ...rec, quiet: true } : rec;
-  };
-  for (const r of scan.routes || []) if (r.framework === 'laravel') routeFinding.set(`${r.file}|${r.line}|${r.method}`, laravelFinding(r));
   const sourceOf = new Map();
   const readSource = (p) => {
     if (!sourceOf.has(p)) { let src = ''; try { src = readHead(path.join(root, p), 262144); } catch { /* unreadable: nothing to go on */ } sourceOf.set(p, src); }
     return sourceOf.get(p);
   };
-  // Serverless Framework: an authorizer (or API key) on the event in serverless.yml checks the caller before the
-  // handler runs; without one, the handler may still check a token itself
-  for (const r of scan.routes || []) {
-    if (r.framework !== 'serverless') continue;
-    const rec = { k: 'route', line: r.line, method: r.method, fn: r.handler };
-    // a wrapper that hands the event on (`(e) => withAuth(e, users.update)`) may name the check among its arguments
-    const wrapper = r.wrapFile ? readSource(r.wrapFile).split('\n').slice(r.wrapLine - 1, r.wrapLine + 15).join('\n').split(/\n\s*export\b/)[0] : '';
-    // only what it's handed counts, not its own name (deleteUser, getSession) or the function it passes the request to
-    const wrapGuard = (wrapper.replace(/^[^=]*=/, '').replace(JS_STRING, '""').match(/[A-Za-z_$][\w$]*/g) || [])
-      .filter((n) => n !== r.wrapName && n !== r.handler).find(isJsGuardName);
-    if (r.auth) Object.assign(rec, { guard: r.auth, via: 'gateway' });
-    else if (wrapGuard) Object.assign(rec, { guard: wrapGuard, via: 'wrapper' });
-    else {
-      const body = readSource(r.file).split('\n').slice(r.line - 1, r.line + 80).join('\n');
-      if (INLINE_CHECK.test(body) || INLINE_CHECK.test(wrapper)) rec.via = 'inline';
-      if (SIGNATURE_CHECK.test(body)) rec.signed = true;
-    }
-    // one verdict per endpoint: several events (with and without an authorizer) can share a handler
-    routeFinding.set(`${r.file}|${r.line}|${r.method}|${r.path}`, rec);
-  }
-  // Supabase Edge Functions answering every request themselves: the function's own code decides who may call it.
-  // Supabase's verify_jwt (on unless config.toml turns it off) isn't counted: the public anon key the website
-  // ships passes it, so it doesn't say the caller signed in.
-  for (const r of scan.routes || []) {
-    if (r.framework !== 'supabase-edge') continue;
-    const body = readSource(r.file);
-    const rec = { k: 'route', line: r.line, method: r.method, fn: null };
-    if (INLINE_CHECK.test(body)) rec.via = 'inline';
-    if (SIGNATURE_CHECK.test(body)) rec.signed = true;
-    routeFinding.set(`${r.file}|${r.line}|${r.method}|${r.path}`, rec);
-  }
-  const published = new Map(); // repo -> addresses it lists for crawlers and AI tools
-  for (const f of scan.files) {
-    if (!LISTING_FILE.test(f.path) || TEST_FILE.test(f.path) || EXAMPLE_FILE.test(f.path)) continue;
-    const k = f.repo ?? '';
-    if (!published.has(k)) published.set(k, new Set());
-    for (const p of listedPaths(f.path, readSource(f.path))) published.get(k).add(p);
-  }
-  const isListed = (repo, p) => {
-    const listed = published.get(repo);
-    if (!listed) return false;
-    if (listed.has(p)) return true;
-    if (!/\[\.\.\./.test(p)) return false; // a catch-all route covers what's listed under it
-    const prefix = p.split('[')[0];
-    return prefix.length > 1 && [...listed].some((x) => x.startsWith(prefix));
-  };
-  const importsOf = new Map();
-  for (const l of graph.links) if (l.a !== l.b && l.a.startsWith('f:') && l.b.startsWith('f:')) { const a = l.a.slice(2); if (!importsOf.has(a)) importsOf.set(a, new Set()); importsOf.get(a).add(l.b.slice(2)); }
-  const PROJECT_IMPORT = /\bfrom\s+['"](?:\.{1,2}\/|@\/|~\/|#)|\bimport\s*\(\s*['"](?:\.{1,2}\/|@\/|~\/|#)|\brequire\(\s*['"](?:\.{1,2}\/|@\/|~\/|#)/g;
-  /** A Next.js route file whose code, and everything it imports, shows no data store, session or server secret. */
-  const readsNothingPrivate = (file, dynamic) => {
-    const seen = new Set([file]), queue = [file];
-    while (queue.length) {
-      const p = queue.pop();
-      const src = readSource(p);
-      if (READS_PRIVATE.test(src) || (dynamic && READS_FILES.test(src))) return false;
-      const next = [...(importsOf.get(p) || [])];
-      // an import we couldn't follow could hold anything
-      if ((src.match(PROJECT_IMPORT) || []).length > next.length) return false;
-      for (const n of next) if (!seen.has(n) && !NOT_ITS_DATA.test(n)) { seen.add(n); queue.push(n); }
-      if (seen.size > 200) return false;
-    }
-    return true;
-  };
-  const marksPublic = (file) => {
-    const src = readSource(file);
-    if (PUBLIC_RESPONSE.test(src) || NEXT_STATIC.test(src)) return true;
-    return [...(importsOf.get(file) || [])].some((p) => { const h = readSource(p); return PUBLIC_RESPONSE.test(h) && !PRIVATE_RESPONSE.test(h); });
-  };
-  /** A reading endpoint that's open on purpose: its address, the project's own listing, its response, or having nothing private to give. */
-  const publicByDesign = (r, fnd, repo) => {
-    if (r.m !== 'GET') return false;
-    if (PUBLIC_FILE_PATH.test(r.p) || isListed(repo, r.p) || fnd.publicResponse) return true;
-    return !!fnd.nextGet && (marksPublic(r.f) || readsNothingPrivate(r.f, /\[/.test(r.p)));
-  };
   const perRepo = new Map(); // repo -> { guarded, open: [], guardCounts }
   const reviewAgain = new Map(); // 'r:<i>' -> accepted entry whose code no longer matches
-  const srcCache = new Map();
-  const srcOf = (p) => { if (!srcCache.has(p)) { let s = ''; try { s = fs.readFileSync(path.join(root, p), 'utf8'); } catch { /* gone or unreadable: fingerprints as empty */ } srcCache.set(p, s); } return srcCache.get(p); };
   const fingerprint = (s) => crypto.createHash('sha1').update(s.replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 10);
-  const jsFiles = scan.files.filter((f) => /^(typescript|javascript)$/.test(f.lang || '') && !TEST_FILE.test(f.path));
-  const defCache = new Map();
-  // Every definition of a function, middleware or method with this name in the project's JS/TS, whole.
-  // ponytail: found by name, not by resolving imports, so two functions with one name both count (extra re-checks, never a miss)
-  const definitionsOf = (name) => {
-    if (defCache.has(name)) return defCache.get(name);
-    const n = name.replace(/[$]/g, '\\$&');
-    const def = new RegExp(`^[ \\t]*(?:(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?function\\s*\\*?\\s*${n}\\b|(?:export\\s+)?(?:const|let|var)\\s+${n}\\s*(?::[^=\\n]+)?=|(?:module\\.)?exports\\.${n}\\s*=|(?:(?:public|private|protected|static|async|readonly)\\s+)*${n}\\s*(?:<[^>\\n]*>)?\\s*\\([^)\\n]*\\)\\s*(?::[^{\\n]+)?\\{|${n}\\s*:\\s*(?:async\\s*)?(?:function\\b|\\(|[A-Za-z_$][\\w$]*\\s*=>))`, 'gm');
-    const out = [];
-    for (const f of jsFiles) { const src = srcOf(f.path); for (const m of src.matchAll(def)) out.push(src.slice(m.index, statementEnd(src, m.index))); }
-    defCache.set(name, out.sort());
-    return defCache.get(name);
-  };
-  // The reviewed code of one route: the whole registration call, plus the definition of every function it names
-  // (handlers, wrappers like asyncHandler(fn), middleware like verifySig or rateLimit(...)), the file's router-wide
-  // `.use(...)` checks above it, checks added where its router is mounted, and the functions those call.
-  // ponytail: two levels deep (route -> controller -> service); a change three calls down goes unnoticed
-  const routeCode = (r) => {
-    const src = srcOf(r.f);
-    const start = src.split('\n').slice(0, r.l - 1).join('\n').length + (r.l > 1 ? 1 : 0);
-    const lang = scanByPath.get(r.f)?.lang;
-    if (!/^(typescript|javascript)$/.test(lang || '')) {
-      // Python and the rest: the decorator and the function under it, up to the next route in the file
-      const next = graph.routes.filter((x) => x.f === r.f && x.l > r.l).map((x) => x.l).sort((a, b) => a - b)[0];
-      return src.split('\n').slice(r.l - 1, next ? next - 1 : undefined).join('\n');
-    }
-    const open = /^[^\n]*?\.\w+\s*\(/.exec(src.slice(start));
-    // No call on the route line (a Nest @Post() decorator, an exported Serverless handler or Next.js route handler):
-    // the decorators around it and the whole function or method they mark, so a body edit still changes the fingerprint
-    const declared = () => {
-      let from = start;
-      while (from > 0) {
-        const lineStart = src.lastIndexOf('\n', from - 2) + 1;
-        if (!/^\s*@/.test(src.slice(lineStart, from))) break;
-        from = lineStart;
-      }
-      let i = start;
-      for (let m; (m = /^\s*@[\w$.]+\s*/.exec(src.slice(i)));) { i += m[0].length; if (src[i] === '(') i = groupEnd(src, i); }
-      return src.slice(from, statementEnd(src, i));
-    };
-    const call = open ? src.slice(start, groupEnd(src, start + open[0].length - 1)) : declared();
-    const before = src.slice(0, start);
-    const uses = [...before.matchAll(/\b\w+\.use\s*\(/g)].map((m) => before.slice(m.index, groupEnd(before, m.index + m[0].length - 1)));
-    const mounted = (scan.routes || []).find((x) => x.file === r.f && x.line === r.l && x.method === r.m)?.mountMw || [];
-    const names = new Set([...[call, ...uses].flatMap((t) => stripStrings(t).slice(t.indexOf('(') + 1).match(/[A-Za-z_$][\w$]*/g) || []), ...mounted.filter((x) => typeof x === 'string')]);
-    for (const k of NOT_NAMES) names.delete(k);
-    const defs = [...names].sort().flatMap(definitionsOf);
-    // one level further: what those handlers and checks call (the service behind a thin controller)
-    const called = new Set(defs.flatMap((d) => [...stripStrings(d).matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)].map((m) => m[1])));
-    for (const k of [...names, ...NOT_NAMES]) called.delete(k);
-    return [call, ...uses, ...defs, ...[...called].sort().flatMap(definitionsOf)].join('\n');
-  };
-  // one address can be registered in several files (a fallback binding): all of them count
-  const endpointCode = (key) => fingerprint(graph.routes.filter((x) => `${x.m} ${x.p}` === key).map(routeCode).sort().join('\n'));
   const appWide = new Map(); // `${file}|${line}` -> an app-wide check and how many endpoints only it protects
-  graph.routes.forEach((r, i) => {
-    const own = routeFinding.get(`${r.f}|${r.l}|${r.m}|${r.p}`) || routeFinding.get(`${r.f}|${r.l}|${r.m}`);
-    const fnd = /\.cs$/.test(r.f) ? csFinding(own, r, cs) : own;
-    if (!fnd) return; // framework we don't analyse: say nothing
-    const gf = fileByPath.get(r.f);
-    if (!gf || kinds(gf.n).some((k) => NOT_USED_KINDS.has(k)) || TEST_FILE.test(r.f)) return;
-    const repo = gf.r ?? '';
-    if (!perRepo.has(repo)) perRepo.set(repo, { guarded: 0, total: 0, open: [], misplaced: [], guardCounts: new Map(), fileGuards: new Map(), guardedIn: new Map() });
-    const pr = perRepo.get(repo);
-    pr.total++; // checked, so "What was checked" counts it
-    if (fnd.public) return; // [AllowAnonymous] / .AllowAnonymous(): public on purpose
-    // a Flask before_request or FastAPI middleware guards that Python app, not a JavaScript server beside it;
-    // a Nest APP_GUARD or useGlobalGuards() guards Nest's controllers, not an Express or Next.js server beside it;
-    // an ASP.NET Core fallback policy guards its own project (the .csproj folder), and nothing else guards C# endpoints
-    const csRoute = /\.cs$/.test(r.f);
-    const global = (globalGuards.get(repo) || []).find((g) => ((g.framework === 'flask' || g.framework === 'fastapi') && /\.py$/.test(r.f))
-      || (g.framework === 'express' && !csRoute) || (g.framework === 'next' && !csRoute && fnd.fn === r.m)
-      || (g.framework === 'aspnet' && csRoute && cs.projectOf(g.file) === cs.projectOf(r.f))
-      || (g.framework === 'nest' && fnd.nest && !fnd.nestPublic));
-    // an unrecognised decorator that turns out to be an auth wrapper defined elsewhere in the project
-    const viaWrapper = !fnd.via && fnd.decos?.find((d) => guardDefs.get(d)?.some((g) => (g.file.split('/')[0] === r.f.split('/')[0])));
-    const mounted = !fnd.via && mountGuard.get(`${r.f}|${r.l}|${r.m}`);
-    // a parameter typed with a dependency alias that checks the caller: `user: AdminUser`
-    const viaAlias = !fnd.via && fnd.types?.find((t) => depGuards.get(repo)?.aliases.has(t));
-    // a FastAPI dependency whose name doesn't say it checks, but whose code does (pyDependencyGuards)
-    const viaDep = !fnd.via && fnd.depRefs?.find((ref) => depGuards.get(repo)?.checks(ref))?.replace(/^\w+:/, '');
-    const viaSignatureHelper = !fnd.via && fnd.calls?.find((name) =>
-      (verifiedHelpers.get(repo)?.get(name) || []).some((helper) => helperImported(r.f, helper, name)));
-    if (fnd.via || global || viaWrapper || mounted || viaAlias || viaDep || viaSignatureHelper) {
-      pr.guarded++; pr.guardedIn.set(r.f, (pr.guardedIn.get(r.f) || 0) + 1);
-      // what the result rests on when only an app-wide check clears an endpoint, so the panel can name it (#72)
-      if (global && !fnd.via && !viaWrapper && !viaAlias && !viaDep && !viaSignatureHelper && (!mounted || mounted === global.name)) {
-        const k = `${global.file}|${global.line}`;
-        if (!appWide.has(k)) appWide.set(k, { ...(repo && repo !== '.' ? { repo } : {}), name: global.name || global.file.split('/').pop(), file: global.file, line: global.line, endpoints: 0 });
-        appWide.get(k).endpoints++;
+
+  // ---------- secrets in code and config ----------
+  runCheck('secrets', 'Secrets in code', () => {
+    const secretFiles = [];
+    for (const f of scan.files) {
+      const s = findings(f.path).filter((x) => x.k === 'secret');
+      if (s.length) secretFiles.push({ path: f.path, list: s });
+    }
+    // credential files (service-account JSON, .pem keys) that the scanner doesn't read as config
+    for (const f of scan.files) {
+      const base = f.path.split('/').pop();
+      if (TEST_FILE.test(f.path) || EXAMPLE_FILE.test(f.path) || /\.pub$/.test(base)) continue;
+      if (!/\.(pem|key|p12|pfx|jks|keystore)$|^id_(rsa|dsa|ecdsa|ed25519)$|service[-_]?account.*\.json$|^credentials?\.json$|firebase-adminsdk.*\.json$|^client_secret.*\.json$|-key\.json$/i.test(base)) continue;
+      let head = '';
+      try { head = readHead(path.join(root, f.path), 65536); } catch { continue; }
+      if (plainKeyIn(head) || /"private_key"\s*:\s*"-----|"client_secret"\s*:\s*"[^"]{8,}/.test(head) || /\.(p12|pfx|jks|keystore)$/i.test(base)) secretFiles.push({ path: f.path, list: [{ k: 'secret', line: 1, what: 'a credentials file (a private key that logs in as your app)', sev: 'high', hint: 'whole file' }], file: true });
+    }
+    const secretIssue = (group) => {
+      const locations = [], notes = {}, items = [];
+      const kinds = new Set(), svcs = new Set();
+      let frontend = false;
+      for (const { path: p, list, file } of group) {
+        list.sort((a, b) => a.line - b.line);
+        const it = itemFor(p);
+        if (it && !items.includes(it)) items.push(it);
+        for (const s of list) {
+          locations.push({ file: p, line: s.line });
+          kinds.add(s.what);
+          if (s.svc) svcs.add(s.svc);
+        }
+        if (isFrontend(p)) frontend = true;
+        if (it) notes[it] = (notes[it] ? notes[it] + ' · ' : '') + list.slice(0, 4).map((s) => `${file ? p.split('/').pop() : `line ${s.line}`}: ${s.name ? `${s.name}, ` : ''}${s.what.replace(/ \(.*\)$/, '')} (${s.hint})`).join(' · ') + (list.length > 4 ? ` · +${list.length - 4} more` : '');
       }
-      const name = fnd.guard || viaWrapper || mounted || viaAlias || viaDep;
-      if (name) {
-        pr.guardCounts.set(name, (pr.guardCounts.get(name) || 0) + 1);
-        if (!pr.fileGuards.has(r.f)) pr.fileGuards.set(r.f, new Map());
-        pr.fileGuards.get(r.f).set(name, (pr.fileGuards.get(r.f).get(name) || 0) + 1);
-      }
-      return;
-    }
-    if (r.m === 'OPTIONS' || r.m === 'HEAD' || fnd.notAllowed || fnd.guest || fnd.quiet) return;
-    // webhook receivers: by URL, or a webhook-ish handler in a webhook file (not that file's admin endpoints)
-    const webhook = (WEBHOOK_PATH.test(r.p) && !WEBHOOK_ADMIN.test(r.p)) || (/webhook|hooks?\//i.test(r.f) && /webhook|hook|notify|event|ingress|pubsub|callback|receive|inbound/i.test(r.h || '') && !/create|list|manage|register|delete|test|setup|sync/i.test((r.h || '') + r.p));
-    if (webhook && fnd.signed) return;
-    // a Stripe webhook that doesn't check Stripe's signature has its own, more specific issue
-    if (stripeFiles.has(r.f) && (webhook || /stripe|payment|hook/i.test(r.p) || graph.routes.filter((x) => x.f === r.f && x.m !== 'GET').length === 1)) return;
-    if (!webhook && PUBLIC_PATH.test(r.p.replace(/<[^>]*>|\{[^}]*\}|:\w+|\[[^\]]*\]/g, 'x'))) return;
-    if ((r.p === '/' || LEGAL_PAGE.test(r.p)) && r.m === 'GET') return;
-    if (!webhook && publicByDesign(r, fnd, repo)) return;
-    const ok = acceptedEndpoint.get(`${r.m} ${r.p}`);
-    if (ok && judge(ok, endpointCode(`${r.m} ${r.p}`))) return;
-    if (ok) reviewAgain.set('r:' + i, ok);
-    const entry = { i, r, fnd, write: !['GET', 'ANY'].includes(r.m), webhook };
-    if (fnd.misplaced) pr.misplaced.push(entry); else pr.open.push(entry);
-  });
-  for (const [repo, pr] of perRepo) {
-    const repoName = repo === '.' ? '' : repo; // a single repo at the root has no name to show
-    const top = (m) => m && [...m.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-    // prefer what this file already uses, then the project's most common real (non-wrapper) check
-    const guardHint = (file, lang) => {
-      // a base controller or hub that carries [Authorize] isn't a check to copy onto an endpoint
-      const copyable = (m) => m && new Map([...m].filter(([n]) => !guardDefs.get(n)?.some((g) => g.base)));
-      const local = top(copyable(pr.fileGuards.get(file)));
-      const name = local || top(new Map([...copyable(pr.guardCounts)].filter(([n]) => !guardDefs.get(n)?.every((g) => g.wrapper))));
-      if (!name) return `the project's existing login check (find how other protected endpoints verify the user; if there is none, ask me before adding one)`;
-      const defs = guardDefs.get(name) || [];
-      const where = defs.find((g) => g.file === file) ? 'defined in this file' : defs.length ? `defined in ${defs[0].file}` : '';
-      const how = guardLabel(name, defs, lang);
-      return `the same check ${local ? 'the other endpoints in this file' : 'the protected endpoints'} already use (${how}${where ? ', ' + where : ''})`;
-    };
-    const routeLine = (e) => `- ${e.r.m} ${e.r.p} — ${e.r.f}:${e.r.l}${e.fnd.fn && !/^[A-Z]+$/.test(e.fnd.fn) ? ` (${e.fnd.fn})` : ''}${e.fnd.defFile ? `, route registered in ${e.fnd.defFile}:${e.fnd.defLine}` : ''}`;
-    if (pr.misplaced.length) {
-      const list = pr.misplaced;
-      issues.push({
-        id: 'misplaced-guard:' + repo, kind: 'unprotected-endpoint', severity: 'high',
-        title: 'A login check is in the wrong place, so it does nothing',
-        detail: `On ${plural(list.length, 'endpoint')} the login check (@${list[0].fnd.misplaced}) is written above the route line instead of below it. Flask only sees what's below, so ${list.length === 1 ? 'it is' : 'they are'} open to anyone even though ${list.length === 1 ? 'it looks' : 'they look'} protected.`,
-        items: list.slice(0, 24).map((e) => 'r:' + e.i),
-        notes: Object.fromEntries(list.slice(0, 24).map((e) => ['r:' + e.i, `@${e.fnd.misplaced} sits above the route line, so it is skipped`])),
-        locations: list.map((e) => ({ file: e.r.f, line: e.r.l })),
-        fix: [`Security fix: these endpoints have their auth decorator above the route decorator, so the framework registers the unprotected function:`, ...list.map(routeLine), ``, `Move each auth decorator directly below the @…route(...) line (route decorator first, then the auth decorator, then def). Change nothing else, then run the tests that cover these endpoints.`].join('\n'),
-      });
-    }
-    if (!pr.open.length) continue;
-    // Nothing in this repo checks the caller: probably protected elsewhere (gateway, private network) or not at all.
-    if (pr.guarded === 0) {
-      const list = pr.open.sort((a, b) => b.write - a.write);
-      issues.push({
-        id: 'no-auth:' + repo, kind: 'unprotected-endpoint', severity: 'medium',
-        title: `None of ${repoName ? `${repoName}’s` : 'your'} endpoints check who is calling`,
-        detail: `${plural(list.length, 'endpoint')} answer anyone who knows the address, with no login check in the code. That's fine only if this server is private (for example behind a company network or a gateway that checks logins); otherwise anyone could read or change its data.`,
-        items: list.slice(0, 24).map((e) => 'r:' + e.i),
-        notes: Object.fromEntries(list.slice(0, 24).map((e) => ['r:' + e.i, e.write ? 'Changes data, no login check' : 'No login check'])),
-        locations: list.map((e) => ({ file: e.r.f, line: e.r.l })),
-        fix: [`Review access control${repoName ? ` in ${repoName}` : ''}. None of these endpoints verify the caller in code:`, ...list.slice(0, 40).map(routeLine), list.length > 40 ? `- …and ${list.length - 40} more` : null, ``, `First tell me in plain words whether this server is reachable from the internet and whether anything in front of it (gateway, network rules) checks logins. If it is public, propose the smallest safe way to require login for the data-changing endpoints (POST/PUT/PATCH/DELETE) first, show me the plan, and wait for my OK before changing code.`].filter((x) => x !== null).join('\n'),
-      });
-      continue;
-    }
-    // One issue per route file
-    const byFile = new Map();
-    for (const e of pr.open) { if (!byFile.has(e.r.f)) byFile.set(e.r.f, []); byFile.get(e.r.f).push(e); }
-    for (const [file, list] of byFile) {
-      list.sort((a, b) => b.write - a.write || a.r.l - b.r.l);
-      const writes = list.filter((e) => e.write && !e.webhook), hooks = list.filter((e) => e.webhook), reads = list.filter((e) => !e.write && !e.webhook);
-      // many providers can't sign webhooks at all, so an unsigned one alone stays low
-      const sev = writes.length ? 'high' : reads.length > 2 ? 'medium' : 'low';
-      const lang = scanByPath.get(file)?.lang;
-      const fileGuarded = pr.guardedIn.get(file) || 0;
-      const sv = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-      const parts = [];
-      if (writes.length) parts.push(sv(writes.length, 'endpoint that changes data (create, update or delete)', 'endpoints that change data (create, update or delete)'));
-      if (reads.length) parts.push(sv(reads.length, 'endpoint that returns data', 'endpoints that return data'));
-      const nOpen = writes.length + reads.length;
-      const hookText = hooks.length ? `${sv(hooks.length, 'webhook (an automatic message from another service) is', 'webhooks (automatic messages from another service) are')} accepted without checking that ${hooks.length === 1 ? 'it really comes' : 'they really come'} from that service, so anyone could send fake ones. Some providers can't sign their messages; if so, that's expected.` : '';
-      issues.push({
-        id: 'open-endpoints:' + file, kind: 'unprotected-endpoint', severity: sev,
-        title: writes.length ? `Anyone could change data through ${nameOf(file)}` : hooks.length ? `Anyone could send fake events to ${nameOf(file)}` : `Anyone could read data from ${nameOf(file)}`,
-        detail: [
-          parts.length ? `${file.split('/').pop()} has ${parts.join(' and ')} with no login check, so anyone who finds the address can use ${nOpen === 1 ? 'it' : 'them'}${fileGuarded > 0 ? ` (${sv(fileGuarded, 'other endpoint', 'other endpoints')} in the same file ${fileGuarded === 1 ? 'is' : 'are'} protected)` : ''}. If ${nOpen === 1 ? 'it is' : 'some are'} meant to be public, that's fine; otherwise ${nOpen === 1 ? 'it needs' : 'they need'} a login check.` : '',
-          parts.length && hooks.length ? `It also accepts ${sv(hooks.length, 'webhook', 'webhooks')} without checking who sent ${hooks.length === 1 ? 'it' : 'them'}.` : hookText,
-        ].filter(Boolean).join(' '),
-        items: list.slice(0, 24).map((e) => 'r:' + e.i),
-        notes: Object.fromEntries(list.slice(0, 24).map((e) => ['r:' + e.i, e.webhook ? 'Webhook with no visible signature check' : e.write ? 'Changes data, no login check' : 'Returns data, no login check'])),
-        locations: list.map((e) => ({ file: e.r.f, line: e.r.l })),
+      const n = locations.length;
+      const sev = group.some((g) => g.list.some((s) => s.sev === 'high')) ? 'high' : 'medium';
+      const one = group.length === 1 ? group[0].path : null;
+      const kindText = kinds.size === 1 ? [...kinds][0].replace(/ \(.*\)$/, '') : 'passwords or keys';
+      return {
+        id: 'secret:' + (one || group.map((g) => g.path).join('|')),
+        kind: 'secret', severity: sev,
+        title: n === 1 ? `A secret key is written into ${one ? one.split('/').pop() : `${group.length} more files`}` : `${n} passwords or keys are written into ${one ? one.split('/').pop() : `${group.length} more files`}`,
+        detail: `${one ? `${nameOf(one)} (${one})` : plural(group.length, 'file')} contains ${n === 1 ? kindText : `${n} secrets (${kindText})`}. Anyone who can see the code can use ${n === 1 ? 'it' : 'them'} to get into ${svcs.size ? [...svcs].slice(0, 4).join(', ') : 'the services they unlock'} as you${frontend ? ', and this code is sent to every visitor’s browser' : ''}. Treat ${n === 1 ? 'it' : 'them'} as leaked: move ${n === 1 ? 'it' : 'them'} out of the code and replace ${n === 1 ? 'it with a new one' : 'them with new ones'}.`,
+        items, notes, locations,
         fix: [
-          `Security fix in ${file}: these endpoints don't check who is calling:`,
-          ...list.map((e) => routeLine(e) + (e.webhook ? ' [webhook]' : '')),
+          `Security fix: hard-coded secrets. Do not print, echo or repeat any secret value in your replies, commits or logs.`,
           ``,
-          `For each endpoint that isn't meant to be public, add ${guardHint(file, lang)}.`,
-          hooks.length ? `For webhooks, verify the provider's signature (using its signing secret from an environment variable) before doing anything, and reject requests that fail.` : null,
-          `If an endpoint is intentionally public (for example a public page or a health check), leave it and tell me why. Don't change anything else; afterwards list exactly which endpoints you protected and run the related tests.`,
-        ].filter((x) => x !== null).join('\n'),
+          `These lines contain ${n === 1 ? 'a secret' : 'secrets'} written directly in the code:`,
+          ...group.flatMap(({ path: p, list, file }) => list.map((s) => `- ${p}${file ? ' (the whole file)' : `:${s.line}`}: ${s.name ? `${s.name} — ` : ''}${s.what.replace(/ \(.*\)$/, '')}`)),
+          ``,
+          `For each one:`,
+          `1. Replace the literal with an environment variable lookup (${group.some((g) => /\.py$/.test(g.path)) ? `os.environ["NAME"] in Python` : ''}${group.some((g) => /\.py$/.test(g.path)) && group.some((g) => /\.[jt]sx?$/.test(g.path)) ? ', ' : ''}${group.some((g) => /\.[jt]sx?$/.test(g.path)) ? 'process.env.NAME in JavaScript/TypeScript' : ''}${!group.some((g) => /\.(py|[jt]sx?)$/.test(g.path)) ? 'or a secret manager reference' : ''}), using a clear variable name. If the app can't run without it, fail with a clear error when it is missing instead of falling back to a hard-coded value.`,
+          `2. Add each variable name (with an empty value, never the real one) to .env.example, and make sure .env is listed in .gitignore.`,
+          frontend ? `3. This is frontend code that ships to the browser. Move the call that needs the secret to a server-side route or function so the key never reaches visitors.` : `3. Update any deployment config (Docker, Cloud Run, Vercel, etc.) so the variable is set in production.`,
+          group.some((g) => g.file) ? `4. Remove the credentials file from the repository (git rm --cached), add its name to .gitignore, and load it from a path given by an environment variable.` : `4. Run the app or its tests to confirm it still starts with the variables set.`,
+          ``,
+          `Then give me a short checklist (without the values) of which services these keys belong to, so I can rotate each one: create a new key in that service's dashboard, put it in my environment, and revoke the old one. Because the old values are in git history, assume they are compromised.`,
+        ].join('\n'),
+      };
+    };
+    secretFiles.sort((a, b) => b.list.length - a.list.length);
+    const MAX_SECRET_ISSUES = 8;
+    secretFiles.slice(0, MAX_SECRET_ISSUES).forEach((g) => issues.push(secretIssue([g])));
+    if (secretFiles.length > MAX_SECRET_ISSUES) issues.push(secretIssue(secretFiles.slice(MAX_SECRET_ISSUES)));
+  });
+
+  // ---------- .env files that are (or will be) committed ----------
+  runCheck('env-files', '.env files', () => {
+    for (const f of scan.files) {
+      const base = f.path.split('/').pop();
+      if (!/^\.env(\.[\w.-]+)?$/i.test(base) || /example|sample|template|dist|defaults?|schema|test/i.test(base)) continue;
+      let src = '';
+      try { src = readHead(path.join(root, f.path), 262144); } catch { continue; }
+      const secretVars = [];
+      src.split('\n').forEach((t, i) => {
+        const m = /^\s*(?:export\s+)?([A-Za-z_][\w.]*)\s*=\s*["']?([^"'#\s]*)/.exec(t);
+        if (!m || !m[2]) return;
+        const n = snake(m[1]);
+        const known = FORMATS.some((fm) => { fm.re.lastIndex = 0; const hit = fm.re.test(m[2]); fm.re.lastIndex = 0; return hit; });
+        if (known || (SECRET_NAME.test(n) && !PUBLIC_NAME.test(n) && valueLooksReal(m[2], n)) || (/url|uri|dsn/i.test(n) && /:\/\/[^:\s\/]{1,200}:[^@\s]{1,200}@/.test(m[2]))) secretVars.push({ name: m[1], line: i + 1 });
+      });
+      if (!secretVars.length) continue;
+      const repoAbs = f.repo ? path.join(root, f.repo) : root;
+      const relInRepo = f.repo ? f.path.slice(f.repo.length + 1) : f.path;
+      const tracked = !!git(repoAbs, ['ls-files', '--', relInRepo]);
+      const it = itemFor(f.path);
+      issues.push({
+        id: 'env-file:' + f.path, kind: 'env-file', severity: tracked ? 'high' : 'medium',
+        title: tracked ? 'Your private settings file is saved in git' : 'Your private settings file isn’t hidden from git',
+        detail: tracked
+          ? `${f.path} holds ${plural(secretVars.length, 'password or key', 'passwords and keys')} and is committed, so everyone with access to the code (and its history) can read them. This file is meant to stay on your computer only.`
+          : `${f.path} holds ${plural(secretVars.length, 'password or key', 'passwords and keys')} and isn’t listed in .gitignore, so the next commit will upload it with your code.`,
+        items: it ? [it] : [], notes: it ? { [it]: `${f.path}: ${secretVars.slice(0, 6).map((v) => v.name).join(', ')}${secretVars.length > 6 ? '…' : ''}` } : {},
+        locations: secretVars.map((v) => ({ file: f.path, line: v.line })),
+        fix: [
+          `Security fix: ${f.path} contains secrets and ${tracked ? 'is committed to git' : 'is not ignored by git'}. Do not print or repeat any value from it.`,
+          ``,
+          `1. Add ${base} (and .env*.local) to ${f.repo ? f.repo + '/' : ''}.gitignore, keeping .env.example tracked.`,
+          tracked ? `2. Stop tracking it without deleting my local copy: git rm --cached "${relInRepo}" (run inside ${f.repo || 'the repo'}), then commit.` : `2. Confirm with git status that the file no longer shows up as a new file.`,
+          `3. Create or update .env.example next to it with the same variable names and empty values: ${secretVars.map((v) => v.name).join(', ')}.`,
+          tracked ? `4. Give me a checklist (names only, no values) of which keys I need to rotate in each service's dashboard, since they are in git history. Mention that removing them from history needs a tool like git filter-repo, and ask before doing that.` : `4. Tell me which deployment settings need these variables.`,
+        ].join('\n'),
       });
     }
-  }
+  });
+
+  // ---------- secret keys in variables the browser gets (NEXT_PUBLIC_, VITE_ …) ----------
+  runCheck('public-env', 'Secret keys the browser gets', () => {
+    const publicVars = new Map(); // name -> { svc, refs: [{file, line}], defs: [{file, line}] }
+    const publicVar = (name) => { if (!publicVars.has(name)) publicVars.set(name, { name, svc: leakyPublicVar(name), refs: [], defs: [] }); return publicVars.get(name); };
+    for (const f of scan.files) if (live(f.path)) for (const x of findings(f.path)) if (x.k === 'public-env') publicVar(x.name).refs.push({ file: f.path, line: x.line });
+    for (const f of scan.files) {
+      const base = f.path.split('/').pop();
+      if (!/^\.env(\.[\w.-]+)?$/i.test(base) || /example|sample|template|dist|schema/i.test(base) || !live(f.path)) continue;
+      let src = '';
+      try { src = readHead(path.join(root, f.path), 262144); } catch { continue; }
+      src.split('\n').forEach((t, i) => {
+        const m = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*["']?([^"'#\s]*)/.exec(t);
+        if (!m || !m[2] || leakyPublicVar(m[1]) === null) return;
+        // VITE_ADMIN_PASSWORD=$2b$12$… is a hash (or ciphertext), not the password
+        if (protectedValue(m[2], m[1])) publicVar(m[1]).protected = true;
+        else if (!PLACEHOLDER.test(m[2]) && !/^\$/.test(m[2])) publicVar(m[1]).defs.push({ file: f.path, line: i + 1 });
+      });
+    }
+    for (const [name, v] of publicVars) if (v.protected && !v.defs.length) publicVars.delete(name);
+    if (publicVars.size) {
+      const vars = [...publicVars.values()];
+      const browserSide = (p) => isFrontend(p) || /\.(jsx|tsx|vue|svelte|astro)$/.test(p);
+      const sev = vars.some((v) => CLIENT_ONLY_PREFIX.test(v.name) || v.refs.some((r) => browserSide(r.file))) ? 'high' : 'medium';
+      const svcs = [...new Set(vars.map((v) => v.svc).filter(Boolean))];
+      const locations = vars.flatMap((v) => [...v.defs, ...v.refs]);
+      const items = [], notes = {};
+      for (const v of vars) for (const loc of [...v.refs, ...v.defs]) {
+        const it = itemFor(loc.file);
+        if (!it) continue;
+        if (!items.includes(it)) items.push(it);
+        const note = `line ${loc.line}: ${v.name}`;
+        if (!(notes[it] || '').includes(note)) notes[it] = (notes[it] ? notes[it] + ' · ' : '') + note;
+      }
+      const names = vars.map((v) => v.name);
+      issues.push({
+        id: 'public-env', kind: 'public-env-secret', severity: sev,
+        title: vars.length === 1 ? `${names[0]} is sent to every visitor’s browser` : `${vars.length} secret keys are sent to every visitor’s browser`,
+        detail: `Settings whose names start with NEXT_PUBLIC_, VITE_ and the like are copied into the code your site sends to every visitor, where anyone can read them in their browser’s developer tools. ${vars.length === 1 ? `${names[0]} looks like a secret key` : `${names.slice(0, 4).join(', ')}${vars.length > 4 ? '…' : ''} look like secret keys`}${svcs.length ? ` (for ${svcs.slice(0, 4).join(', ')})` : ''}, so anyone could use ${vars.length === 1 ? 'it' : 'them'} as you: run up your bill, send messages as you, or reach your data.${sev === 'medium' ? ' Right now only server code seems to read it, so it may not have reached a browser yet, but the name invites that.' : ''}`,
+        items, notes, locations,
+        fix: [
+          `Security fix: secret keys in public environment variables (the browser gets every variable with these prefixes). Do not print, echo or repeat any key value.`,
+          ``,
+          ...vars.map((v) => `- ${v.name}${v.svc ? ` (${v.svc})` : ''}: ${[...v.defs.map((d) => `set in ${d.file}:${d.line}`), ...v.refs.map((r) => `used in ${r.file}:${r.line}`)].slice(0, 6).join(', ')}`),
+          ``,
+          `For each one:`,
+          `1. Rename it without the public prefix (for example OPENAI_API_KEY instead of VITE_OPENAI_API_KEY) in the .env files, .env.example and the hosting settings.`,
+          `2. Move every place that uses it into server-side code (a Next.js route handler or server action, a Supabase Edge Function, a serverless function or the existing backend) and have the frontend call that instead, so the key never reaches the browser.`,
+          vars.some((v) => v.svc === 'Supabase') ? `3. For the Supabase service-role key: browser code should use the anon key and rely on row-level security; only server code may use the service-role key.` : `3. Keep the frontend working the same way, and run the app to check.`,
+          ``,
+          `Then give me a checklist (names only, no values) of the keys to rotate in each service's dashboard: anyone who loaded the site may have copied them.`,
+        ].join('\n'),
+      });
+    }
+  });
+
+  // ---------- Supabase tables anyone can read and change ----------
+  runCheck('supabase', 'Supabase table rules', () => {
+    usesSupabase = scan.files.some((f) => /(^|\/)supabase\/(migrations\/|config\.toml$|functions\/)/.test(f.path) || findings(f.path).some((x) => x.k === 'uses-supabase'));
+    if (usesSupabase) {
+      const byRepo = new Map(); // repo -> [file, …] in path order (migrations are named by timestamp)
+      for (const f of scan.files) if (f.lang === 'sql' && live(f.path) && findings(f.path).some((x) => x.k.startsWith('sql-'))) { const k = f.repo ?? ''; if (!byRepo.has(k)) byRepo.set(k, []); byRepo.get(k).push(f.path); }
+      for (const [repo, sqlFiles] of byRepo) {
+        const tables = new Map(); // table -> { file, line, rls, off }
+        const policies = [];
+        for (const p of sqlFiles.sort()) for (const x of findings(p)) {
+          const t = tables.get(x.table);
+          if (x.k === 'sql-table' && !t) tables.set(x.table, { file: p, line: x.line, rls: null });
+          else if (x.k === 'sql-rls' && t) { t.rls = x.on; t.off = x.on ? null : { file: p, line: x.line }; t.dyn = null; }
+          // switched on (or off) for tables the migration doesn't name: each table it may cover becomes "can't tell"
+          else if (x.k === 'sql-rls-dynamic') { for (const u of tables.values()) if (x.on ? u.rls !== true : u.rls === true) { u.rls = 'unsure'; u.dyn = { file: p, line: x.line, on: x.on }; } }
+          else if (x.k === 'sql-rename' && t) { tables.delete(x.table); tables.set(x.to, t); for (const pol of policies) if (pol.table === x.table) pol.table = x.to; }
+          else if (x.k === 'sql-drop') tables.delete(x.table);
+          else if (x.k === 'sql-open-policy') policies.push({ ...x, file: p });
+        }
+        const short = (t) => t.replace(/^public\./, '');
+        const open = [...tables.entries()].filter(([name, t]) => name.startsWith('public.') && t.rls !== true && t.rls !== 'unsure');
+        const unsure = [...tables.entries()].filter(([name, t]) => name.startsWith('public.') && t.rls === 'unsure');
+        supabaseTables += [...tables.keys()].filter((name) => name.startsWith('public.')).length;
+        if (open.length) {
+          const items = [], notes = {};
+          for (const [name, t] of open) {
+            const it = itemFor(t.file);
+            if (!it) continue;
+            if (!items.includes(it)) items.push(it);
+            notes[it] = (notes[it] ? notes[it] + ' · ' : '') + `line ${t.line}: ${short(name)} (row-level security ${t.off ? 'switched off' : 'never switched on'})`;
+          }
+          const list = open.map(([name]) => short(name));
+          issues.push({
+            id: 'rls:' + repo, kind: 'database-rules', severity: 'high',
+            title: open.length === 1 ? `Anyone can read and change your ${list[0]} table` : `Anyone can read and change ${open.length} of your database tables`,
+            detail: `Your app talks to Supabase with a public key that every visitor’s browser has. Row-level security is what stops one person from reading or changing someone else’s rows, and it’s off for ${open.length === 1 ? `the ${list[0]} table` : `${list.slice(0, 6).join(', ')}${list.length > 6 ? ` and ${list.length - 6} more` : ''}`}. Without it, anyone can use that key to read, change or delete every row${open.length === 1 ? '' : ' in them'}. If your app only reaches the database from its own server, the risk is lower, but switching it on is still the safe default.`,
+            items, notes,
+            locations: open.map(([, t]) => t.off || { file: t.file, line: t.line }),
+            fix: [
+              `Security fix: Supabase tables without row-level security (RLS). Do not print any keys.`,
+              ``,
+              `Anyone with the app's public (anon) key can read and change these tables:`,
+              ...open.map(([name, t]) => `- ${name}: created in ${t.file}:${t.line}${t.off ? `, row-level security switched off in ${t.off.file}:${t.off.line}` : ''}`),
+              ``,
+              `1. Read how the app uses each table: which pages read or write it, and whether rows belong to a user (for example a user_id column that should match auth.uid()).`,
+              `2. Write one new migration (don't edit the old ones) that runs \`alter table <table> enable row level security;\` for each table, plus policies so the app keeps working: usually signed-in users can read and change only their own rows (\`using (auth.uid() = user_id)\`), and tables meant to be public get a read-only policy. Server code that uses the service-role key isn't affected by these rules.`,
+              `3. Explain the policies to me in plain words before applying anything, and don't loosen any existing policy.`,
+              `4. Tell me how to apply the migration (for example \`supabase db push\`) and how to check, while signed out, that I can't read other people's rows.`,
+            ].join('\n'),
+          });
+        }
+        if (unsure.length) {
+          const items = [], notes = {};
+          for (const [name, t] of unsure) {
+            const it = itemFor(t.dyn.file);
+            if (!it) continue;
+            if (!items.includes(it)) items.push(it);
+            const note = `line ${t.dyn.line}: row-level security switched ${t.dyn.on ? 'on' : 'off'} for tables this migration doesn’t name`;
+            if (!(notes[it] || '').includes(note)) notes[it] = (notes[it] ? notes[it] + ' · ' : '') + note;
+          }
+          const list = unsure.map(([name]) => short(name));
+          const where = [...new Map(unsure.map(([, t]) => [`${t.dyn.file}:${t.dyn.line}`, t.dyn])).values()];
+          issues.push({
+            id: 'rls-unsure:' + repo, kind: 'database-rules', severity: 'medium',
+            title: unsure.length === 1 ? `Floorplan can’t tell whether your ${list[0]} table is protected` : `Floorplan can’t tell whether ${unsure.length} of your database tables are protected`,
+            detail: `A migration (${where[0].file.split('/').pop()}, line ${where[0].line}) switches row-level security ${unsure[0][1].dyn.on ? 'on' : 'off'} with SQL it puts together as it runs, so Floorplan can’t see which tables it covers. If ${unsure.length === 1 ? `the ${list[0]} table` : `any of ${list.slice(0, 6).join(', ')}${list.length > 6 ? ` or ${list.length - 6} more` : ''}`} ends up without it, anyone with your app’s public key could read or change every row there. Worth checking once in the Supabase dashboard, where a table without it is marked “RLS disabled”.`,
+            items, notes,
+            locations: where.map((w) => ({ file: w.file, line: w.line })),
+            fix: [
+              `Security check: Supabase tables whose row-level security (RLS) is set by dynamic SQL. Do not print any keys.`,
+              ``,
+              `Row-level security is switched on or off with SQL built at run time here:`,
+              ...where.map((w) => `- ${w.file}:${w.line}`),
+              ``,
+              `Check whether that covers each of these tables:`,
+              ...unsure.map(([name, t]) => `- ${name}: created in ${t.file}:${t.line}`),
+              ``,
+              `1. Read the migration and tell me in plain words which tables it switches row-level security on for.`,
+              `2. For any table it misses, write one new migration (don't edit the old ones) that runs \`alter table <table> enable row level security;\` plus policies so the app keeps working (usually \`using (auth.uid() = user_id)\` for rows that belong to a user). Show me before applying anything.`,
+              `3. Tell me how to check, while signed out, that I can't read other people's rows.`,
+            ].join('\n'),
+          });
+        }
+        const loose = policies.filter((pol) => tables.get(pol.table)?.rls === true);
+        if (loose.length) {
+          const verb = (cmd) => ({ insert: 'add', update: 'change', delete: 'delete' }[cmd] || 'add, change and delete');
+          const rowsOf = (cmd, t) => `${verb(cmd)} rows ${{ insert: 'to', delete: 'from' }[cmd] || 'in'} ${t}`;
+          const items = [], notes = {};
+          for (const pol of loose) {
+            const it = itemFor(pol.file);
+            if (!it) continue;
+            if (!items.includes(it)) items.push(it);
+            notes[it] = (notes[it] ? notes[it] + ' · ' : '') + `line ${pol.line}: “${pol.policy}” lets anyone ${rowsOf(pol.cmd, short(pol.table))}`;
+          }
+          issues.push({
+            id: 'open-policy:' + repo, kind: 'database-rules', severity: 'medium',
+            title: loose.length === 1 ? `A database rule lets anyone change your ${short(loose[0].table)} table` : `${loose.length} database rules let anyone change your data`,
+            detail: `${loose.length === 1 ? `The rule “${loose[0].policy}” lets anyone` : `These rules let anyone`}${loose.some((pol) => pol.signedOut) ? ', even people who aren’t signed in,' : ''} ${loose.length === 1 ? rowsOf(loose[0].cmd, short(loose[0].table)) : `add, change or delete rows in ${[...new Set(loose.map((pol) => short(pol.table)))].slice(0, 5).join(', ')}`}. If a table is a public form (like a waitlist or contact form), letting anyone add rows is fine; otherwise limit it to signed-in users and their own rows.`,
+            items, notes,
+            locations: loose.map((pol) => ({ file: pol.file, line: pol.line })),
+            fix: [
+              `Security review: Supabase row-level security policies that allow anyone to change data (\`using (true)\` / \`with check (true)\` for anon or public):`,
+              ...loose.map((pol) => `- “${pol.policy}” on ${pol.table} (for ${pol.cmd}) — ${pol.file}:${pol.line}`),
+              ``,
+              `For each one, tell me in plain words what it allows and whether the app needs that. If the table isn't meant to be public, replace \`true\` with a check such as \`auth.uid() = user_id\`, limited to authenticated users, in a new migration. If it's a public form, keep adding rows open but make sure nobody can read, change or delete other people's rows. Show me the change before applying it.`,
+            ].join('\n'),
+          });
+        }
+      }
+    }
+  });
+
+  // ---------- Firebase security rules that let anyone in ----------
+  runCheck('firebase', 'Firebase rules', () => {
+    const today = new Date();
+    const longDate = (d) => d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'long', day: 'numeric', year: 'numeric' });
+    for (const f of scan.files) {
+      const base = f.path.split('/').pop();
+      if (!live(f.path) || !(/\.rules$/i.test(base) || /^database(\.[\w-]+)?\.rules\.json$/i.test(base))) continue;
+      let src = '';
+      try { src = readHead(path.join(root, f.path), 262144); } catch { continue; }
+      const rtdb = /\.json$/i.test(base);
+      const service = rtdb ? 'Realtime Database' : /service\s+firebase\.storage/.test(src) ? 'Storage' : /service\s+cloud\.firestore/.test(src) ? 'Firestore' : null;
+      if (!service) continue;
+      firebaseFiles.push(f.path);
+      const rules = rtdb ? firebaseRtdbRules(src, today) : firebaseRules(src, today);
+      // the whole database, or (Firestore and Storage) any change beyond adding new records to one place
+      const severe = (r) => r.wide || (!rtdb && !r.createOnly);
+      const writes = rules.filter((r) => r.write && r.open !== 'expired' && severe(r));
+      const deepWrites = rules.filter((r) => r.write && r.open === 'always' && !severe(r));
+      const reads = rules.filter((r) => r.read && !r.write && r.open !== 'expired' && r.wide);
+      const until = rules.find((r) => r.open === 'until');
+      const expired = rules.find((r) => r.open === 'expired');
+      if (!writes.length && !deepWrites.length && !reads.length && !expired) continue;
+      const files = service === 'Storage';
+      const what = files ? 'files' : 'data';
+      const deploy = { Firestore: 'firestore:rules', Storage: 'storage', 'Realtime Database': 'database' }[service];
+      const shown = [...writes, ...deepWrites, ...reads, ...(expired ? [expired] : [])];
+      let title, detail, severity;
+      if (until && writes.length) {
+        severity = 'high';
+        title = `Your Firebase ${service} is open to anyone until ${longDate(until.until)}`;
+        detail = `${base} still has Firebase’s “test mode” rules: anyone can read and change ${files ? 'every file' : 'everything'} until ${longDate(until.until)}, without signing in or using your app. After that date every request is refused and the app stops working, so replace them with real rules rather than moving the date.`;
+      } else if (writes.length) {
+        severity = 'high';
+        title = files ? 'Anyone can upload, replace or delete your Firebase files' : `Anyone can change or delete your Firebase ${service} data`;
+        detail = `A rule in ${base} (line ${writes[0].line}, at ${writes[0].where}) lets anyone, signed in or not, ${files ? 'upload, replace or delete files' : 'add, change or delete data'}. Your app’s Firebase settings are in every visitor’s browser, so anyone can use them to reach your ${service} directly, without going through your app.`;
+      } else if (deepWrites.length || reads.length) {
+        severity = 'medium';
+        title = reads.length && !deepWrites.length ? `Anyone can read everything in your Firebase ${service}` : `Anyone can change part of your Firebase ${service}`;
+        detail = [
+          reads.length ? `A rule in ${base} (line ${reads[0].line}) lets anyone read every ${files ? 'file' : 'record'}, including data that may belong to your users. If everything there is meant to be public, that’s fine; otherwise it needs a sign-in check.` : '',
+          deepWrites.length ? `A rule in ${base} (line ${deepWrites[0].line}) lets anyone ${deepWrites[0].createOnly ? 'add to' : 'change'} ${deepWrites[0].where} without signing in. If that’s a public form (like a waitlist or contact form), that can be fine; otherwise it needs a sign-in check.` : '',
+        ].filter(Boolean).join(' ');
+      } else {
+        severity = 'medium';
+        title = `Your Firebase ${service} test-mode rules ran out on ${longDate(expired.until)}`;
+        detail = `${base} has Firebase’s “test mode” rules, which stopped allowing access on ${longDate(expired.until)}. Every read and write is now refused, so the parts of the app that use ${service} won’t work. Replace them with real rules instead of moving the date, which would open everything to anyone again.`;
+      }
+      const it = itemFor(f.path);
+      issues.push({
+        id: 'firebase-rules:' + f.path, kind: 'database-rules', severity, title, detail,
+        items: it ? [it] : [], notes: it ? { [it]: shown.slice(0, 4).map((r) => `line ${r.line}: ${r.text}`).join(' · ') } : {},
+        locations: shown.map((r) => ({ file: f.path, line: r.line })),
+        fix: [
+          `Security fix: Firebase ${service} security rules in ${f.path}.`,
+          ``,
+          `These rules let anyone in (or have expired):`,
+          ...shown.map((r) => `- line ${r.line}: ${r.text}`),
+          ``,
+          `1. Read how the app uses each ${rtdb ? 'path' : files ? 'storage folder' : 'collection'}: what each screen reads and writes, and which data belongs to a user (for example ${files ? 'files under a folder named after the user’s uid' : 'documents keyed by the user’s uid, or with an ownerId field'}).`,
+          `2. Rewrite the rules so signed-in users can only read and write their own ${what} (${rtdb ? 'auth != null && auth.uid === $uid' : files ? 'request.auth != null && request.auth.uid == userId' : 'request.auth != null && request.auth.uid == resource.data.ownerId'}), public content is read-only, and everything else is denied. Don't use test-mode dates.`,
+          `3. Explain the new rules to me in plain words and wait for my OK.`,
+          `4. Then deploy them with \`firebase deploy --only ${deploy}\` and check them in the Firebase console's Rules Playground (or the emulator): a signed-out user shouldn't be able to read or change anything private.`,
+        ].join('\n'),
+      });
+    }
+  });
+
+  // ---------- Stripe webhooks that don't check Stripe's signature ----------
+  runCheck('stripe', 'Stripe webhooks', () => {
+    for (const f of scan.files) if (live(f.path)) { const x = findings(f.path).find((y) => y.k === 'stripe-unsigned'); if (x) stripeFiles.set(f.path, x); }
+    for (const [file, x] of stripeFiles) {
+      const routesHere = graph.routes.map((r, i) => ({ r, i })).filter(({ r }) => r.f === file && r.m !== 'GET');
+      const it = itemFor(file);
+      const items = [...(it ? [it] : []), ...routesHere.map(({ i }) => 'r:' + i)];
+      const fixSteps = STRIPE_FIX[stripeStack(file)];
+      issues.push({
+        id: 'stripe-webhook:' + file, kind: 'stripe-webhook', severity: 'high',
+        title: `Anyone could fake a Stripe payment in ${nameOf(file)}`,
+        detail: `${file.split('/').pop()} acts on Stripe events (like “${x.events[0]}”) without checking Stripe’s signature, so anyone who finds the address can send a fake “payment succeeded” message and get orders, credits or a subscription for free. Stripe signs every real event; checking that signature takes a few lines.`,
+        items, notes: Object.fromEntries(items.map((id) => [id, id.startsWith('r:') ? 'Receives Stripe events without checking they’re real' : `line ${x.line}: handles ${x.events.join(', ')} without checking Stripe’s signature`])),
+        locations: [{ file, line: x.line }],
+        fix: [
+          `Security fix in ${file}: verify Stripe webhook signatures before acting on any event. Do not print any secret values.`,
+          ``,
+          `It handles ${x.events.join(', ')} (line ${x.line}) without calling ${fixSteps.verify}.`,
+          ``,
+          ...fixSteps.steps,
+          `3. Use only the verified event from then on, and handle each event once even if Stripe sends it again.`,
+          fixSteps.secret,
+        ].join('\n'),
+      });
+    }
+  });
+
+  // ---------- servers that let any website call them (CORS) ----------
+  runCheck('cors', 'Websites allowed to call the server', () => {
+    for (const f of scan.files) if (live(f.path)) for (const x of findings(f.path)) if (x.k === 'cors-any') cors.push({ file: f.path, ...x });
+    if (cors.length) {
+      const cred = cors.filter((c) => c.credentials);
+      const filesC = [...new Set(cors.map((c) => c.file))];
+      const items = [], notes = {};
+      for (const c of cors) {
+        const it = itemFor(c.file);
+        if (!it) continue;
+        if (!items.includes(it)) items.push(it);
+        notes[it] = (notes[it] ? notes[it] + ' · ' : '') + `line ${c.line}: ${c.how}${c.credentials ? ', with login cookies' : ''}`;
+      }
+      issues.push({
+        id: 'cors', kind: 'cors', severity: cred.length ? 'medium' : 'low',
+        title: cred.length ? 'Any website could act as your signed-in users' : 'Any website can call your server from a visitor’s browser',
+        detail: cred.length
+          ? `${cred[0].file.split('/').pop()} lets any website call this server from a visitor’s browser and send along their login cookies. So a site a signed-in user happens to visit could quietly read their data or act as them. Allow only your own app’s address instead.`
+          : `${filesC.length === 1 ? filesC[0].split('/').pop() : `${filesC.length} files`} tell browsers that any website may call this server. That’s fine for a public API that doesn’t use login cookies (for example one that checks a token in the Authorization header); otherwise, allow only your own app’s address.`,
+        items, notes,
+        locations: cors.map((c) => ({ file: c.file, line: c.line })),
+        fix: [
+          `Security review: CORS settings that allow every website:`,
+          ...cors.map((c) => `- ${c.file}:${c.line}: ${c.how}${c.credentials ? ' (with credentials)' : ''}`),
+          ``,
+          `First tell me in plain words whether this server uses login cookies or sessions, and which websites legitimately call it. Then replace the allow-everything setting with an explicit list of allowed origins read from an environment variable (for example ALLOWED_ORIGINS=https://myapp.com,http://localhost:3000). Keep credentials only if the app logs in with cookies, and never combine them with "*" or with echoing back whatever origin asks. Show me the change before making it, and change nothing else.`,
+        ].join('\n'),
+      });
+    }
+  });
+
+  // ---------- endpoints anyone can call ----------
+  runCheck('endpoints', 'Endpoint sign-in', () => {
+    const routeFinding = new Map(); // `${file}|${line}|${method}` -> finding
+    // ASP.NET Core facts that span files: projects, mounted and inherited access, handler checks, base classes
+    const cs = csBuildContext(scan, findings);
+    const globalGuards = new Map(); // repo -> [{framework, name, file}]
+    const guardDefs = new Map();    // name -> [{ file, wrapper }]
+    for (const f of scan.files) for (const x of findings(f.path)) {
+      if (x.k === 'route') routeFinding.set(`${f.path}|${x.line}|${x.method}`, x);
+      // app-wide checks count only from the app itself, not from scripts or tests that spin up their own
+      if (x.k === 'global-guard' && !TEST_FILE.test(f.path) && !/(^|\/)(scripts?|tools|bin|examples?)\//.test(f.path) && !(fileByPath.has(f.path) && kinds(fileByPath.get(f.path).n).some((k) => NOT_USED_KINDS.has(k)))) { const k = f.repo ?? ''; if (!globalGuards.has(k)) globalGuards.set(k, []); globalGuards.get(k).push({ ...x, file: f.path }); }
+      if (x.k === 'guard-def' && !TEST_FILE.test(f.path)) { if (!guardDefs.has(x.name)) guardDefs.set(x.name, []); guardDefs.get(x.name).push({ file: f.path, wrapper: !!x.wrapper, ...(x.base ? { base: true } : {}) }); }
+    }
+    const verifiedHelpers = new Map();
+    for (const f of scan.files) {
+      if (TEST_FILE.test(f.path)) continue;
+      for (const x of findings(f.path)) {
+        if (x.k !== 'py-verified-helper') continue;
+        const repo = f.repo ?? '';
+        if (!verifiedHelpers.has(repo)) verifiedHelpers.set(repo, new Map());
+        const byName = verifiedHelpers.get(repo);
+        if (!byName.has(x.name)) byName.set(x.name, []);
+        byName.get(x.name).push(f.path);
+      }
+    }
+    const routeImports = new Map();
+    const helperImported = (file, helper, name) => {
+      if (file === helper) return true;
+      let src = routeImports.get(file);
+      if (src === undefined) {
+        try { src = fs.readFileSync(path.join(root, file), 'utf8'); }
+        catch { src = ''; }
+        routeImports.set(file, src);
+      }
+      const moduleName = helper.replace(/\.py$/, '').replace(/\//g, '.');
+      const mod = moduleName.replaceAll('.', '\\.');
+      return new RegExp('^\\s*from\\s+' + mod + '\\s+import\\s+[^\\n]*\\b' + name + '\\b', 'm').test(src);
+    };
+    const depGuards = pyDependencyGuards(scan.files.filter((f) => !TEST_FILE.test(f.path)), findings);
+    for (const [repo, { aliases }] of depGuards) for (const [name, file] of aliases) {
+      if (!guardDefs.has(name)) guardDefs.set(name, []);
+      guardDefs.get(name).push({ file, alias: true, repo });
+    }
+    // a sign-in check applied where the route's router is mounted: app.use('/admin', requireStaff, adminRouter),
+    // or app.include_router(admin.router, dependencies=[Depends(require_admin)]) (a database session isn't one)
+    // In JavaScript that includes app.use('/api/*', auth) and router.use(requireAuth) above a mounted router, judged
+    // like app-wide middleware since they cover every route behind them (app.use('/api', cors()) isn't one), and a
+    // route served at two paths (mounted twice, or under /api and outside it) is open if either is.
+    const isPy = (r) => scanByPath.get(r.file)?.lang === 'python';
+    const mountCheck = (r) => r.framework !== 'laravel' && r.mountMw?.find(isPy(r) ? isGuardDep : isUseGuard);
+    const mountGuard = new Map((scan.routes || []).filter(mountCheck).map((r) => [`${r.file}|${r.line}|${r.method}`, mountCheck(r)]));
+    for (const r of scan.routes || []) if (!isPy(r) && !mountCheck(r)) mountGuard.delete(`${r.file}|${r.line}|${r.method}`);
+    // Laravel: the route's own middleware and its groups' (through the app's aliases and groups), then the
+    // controller's middleware, a form request that checks the user, or a check inside the method
+    const lvConfig = new Map(); // repo -> { aliases, groups }
+    const formRequests = new Set();
+    for (const f of scan.files) for (const x of findings(f.path)) {
+      if (x.k === 'php-form-request') formRequests.add(String(x.cls).toLowerCase());
+      if (x.k !== 'laravel-mw') continue;
+      const k = f.repo ?? '';
+      const c = lvConfig.get(k) || { aliases: {}, groups: {} };
+      Object.assign(c.aliases, x.aliases);
+      for (const [g, list] of Object.entries(x.groups || {})) c.groups[g] = [...(c.groups[g] || []), ...list];
+      lvConfig.set(k, c);
+    }
+    // a controller file's own middleware and its methods' facts, gathered once per file rather than once per route
+    const factsOf = new Map();
+    const phpFacts = (file) => {
+      if (!factsOf.has(file)) {
+        const fns = new Map();
+        let ctrlMw = null;
+        for (const x of findings(file)) {
+          if (x.k === 'php-ctrl-mw' && !ctrlMw) ctrlMw = x;
+          else if (x.k === 'php-fn' && !fns.has(x.fn.toLowerCase())) fns.set(x.fn.toLowerCase(), x);
+        }
+        factsOf.set(file, { ctrlMw, fns });
+      }
+      return factsOf.get(file);
+    };
+    const laravelFinding = (r) => {
+      const { aliases, groups } = lvConfig.get(scanByPath.get(r.file)?.repo ?? '') || { aliases: {}, groups: {} };
+      const expand = (n, depth = 0) => { const g = groups[n.split(':')[0]]; return g && depth < 6 ? g.flatMap((x) => expand(x, depth + 1)) : [n]; };
+      const rec = { k: 'route', line: r.line, method: r.method, fn: r.action?.fn || null, ...(r.defFile ? { defFile: r.defFile, defLine: r.defLine } : {}) };
+      const names = [...(r.mw || []), ...(r.mountMw || [])].flatMap((n) => expand(n));
+      if (names.some((n) => n.split(':')[0] === 'guest')) return { ...rec, guest: true }; // for people who aren't signed in: sign-in pages
+      const mw = names.find((n) => laravelGuard(n, aliases));
+      if (mw) return { ...rec, guard: mw.split(':')[0], via: 'middleware' };
+      const fn = r.action?.fn;
+      const own = phpFacts(r.file);
+      const ctrl = own.ctrlMw?.items.filter((i) => (!i.only || i.only.includes(fn)) && !(i.except || []).includes(fn)).flatMap((i) => expand(i.name)).find((n) => laravelGuard(n, aliases));
+      if (ctrl) return { ...rec, guard: ctrl.split(':')[0], via: 'controller' };
+      const method = fn && own.fns.get(fn.toLowerCase());
+      const request = method?.takes?.find((t) => formRequests.has(t.toLowerCase()));
+      if (request) return { ...rec, guard: request.split('\\').pop(), via: 'form request' };
+      if (method?.checked) return { ...rec, via: 'inline' };
+      // a closure that only redirects or answers something fixed, or a plain page: nothing to protect
+      return r.quiet ? { ...rec, quiet: true } : rec;
+    };
+    for (const r of scan.routes || []) if (r.framework === 'laravel') routeFinding.set(`${r.file}|${r.line}|${r.method}`, laravelFinding(r));
+    // Serverless Framework: an authorizer (or API key) on the event in serverless.yml checks the caller before the
+    // handler runs; without one, the handler may still check a token itself
+    for (const r of scan.routes || []) {
+      if (r.framework !== 'serverless') continue;
+      const rec = { k: 'route', line: r.line, method: r.method, fn: r.handler };
+      // a wrapper that hands the event on (`(e) => withAuth(e, users.update)`) may name the check among its arguments
+      const wrapper = r.wrapFile ? readSource(r.wrapFile).split('\n').slice(r.wrapLine - 1, r.wrapLine + 15).join('\n').split(/\n\s*export\b/)[0] : '';
+      // only what it's handed counts, not its own name (deleteUser, getSession) or the function it passes the request to
+      const wrapGuard = (wrapper.replace(/^[^=]*=/, '').replace(JS_STRING, '""').match(/[A-Za-z_$][\w$]*/g) || [])
+        .filter((n) => n !== r.wrapName && n !== r.handler).find(isJsGuardName);
+      if (r.auth) Object.assign(rec, { guard: r.auth, via: 'gateway' });
+      else if (wrapGuard) Object.assign(rec, { guard: wrapGuard, via: 'wrapper' });
+      else {
+        const body = readSource(r.file).split('\n').slice(r.line - 1, r.line + 80).join('\n');
+        if (INLINE_CHECK.test(body) || INLINE_CHECK.test(wrapper)) rec.via = 'inline';
+        if (SIGNATURE_CHECK.test(body)) rec.signed = true;
+      }
+      // one verdict per endpoint: several events (with and without an authorizer) can share a handler
+      routeFinding.set(`${r.file}|${r.line}|${r.method}|${r.path}`, rec);
+    }
+    // Supabase Edge Functions answering every request themselves: the function's own code decides who may call it.
+    // Supabase's verify_jwt (on unless config.toml turns it off) isn't counted: the public anon key the website
+    // ships passes it, so it doesn't say the caller signed in.
+    for (const r of scan.routes || []) {
+      if (r.framework !== 'supabase-edge') continue;
+      const body = readSource(r.file);
+      const rec = { k: 'route', line: r.line, method: r.method, fn: null };
+      if (INLINE_CHECK.test(body)) rec.via = 'inline';
+      if (SIGNATURE_CHECK.test(body)) rec.signed = true;
+      routeFinding.set(`${r.file}|${r.line}|${r.method}|${r.path}`, rec);
+    }
+    const published = new Map(); // repo -> addresses it lists for crawlers and AI tools
+    for (const f of scan.files) {
+      if (!LISTING_FILE.test(f.path) || TEST_FILE.test(f.path) || EXAMPLE_FILE.test(f.path)) continue;
+      const k = f.repo ?? '';
+      if (!published.has(k)) published.set(k, new Set());
+      for (const p of listedPaths(f.path, readSource(f.path))) published.get(k).add(p);
+    }
+    const isListed = (repo, p) => {
+      const listed = published.get(repo);
+      if (!listed) return false;
+      if (listed.has(p)) return true;
+      if (!/\[\.\.\./.test(p)) return false; // a catch-all route covers what's listed under it
+      const prefix = p.split('[')[0];
+      return prefix.length > 1 && [...listed].some((x) => x.startsWith(prefix));
+    };
+    const importsOf = new Map();
+    for (const l of graph.links) if (l.a !== l.b && l.a.startsWith('f:') && l.b.startsWith('f:')) { const a = l.a.slice(2); if (!importsOf.has(a)) importsOf.set(a, new Set()); importsOf.get(a).add(l.b.slice(2)); }
+    const PROJECT_IMPORT = /\bfrom\s+['"](?:\.{1,2}\/|@\/|~\/|#)|\bimport\s*\(\s*['"](?:\.{1,2}\/|@\/|~\/|#)|\brequire\(\s*['"](?:\.{1,2}\/|@\/|~\/|#)/g;
+    /** A Next.js route file whose code, and everything it imports, shows no data store, session or server secret. */
+    const readsNothingPrivate = (file, dynamic) => {
+      const seen = new Set([file]), queue = [file];
+      while (queue.length) {
+        const p = queue.pop();
+        const src = readSource(p);
+        if (READS_PRIVATE.test(src) || (dynamic && READS_FILES.test(src))) return false;
+        const next = [...(importsOf.get(p) || [])];
+        // an import we couldn't follow could hold anything
+        if ((src.match(PROJECT_IMPORT) || []).length > next.length) return false;
+        for (const n of next) if (!seen.has(n) && !NOT_ITS_DATA.test(n)) { seen.add(n); queue.push(n); }
+        if (seen.size > 200) return false;
+      }
+      return true;
+    };
+    const marksPublic = (file) => {
+      const src = readSource(file);
+      if (PUBLIC_RESPONSE.test(src) || NEXT_STATIC.test(src)) return true;
+      return [...(importsOf.get(file) || [])].some((p) => { const h = readSource(p); return PUBLIC_RESPONSE.test(h) && !PRIVATE_RESPONSE.test(h); });
+    };
+    /** A reading endpoint that's open on purpose: its address, the project's own listing, its response, or having nothing private to give. */
+    const publicByDesign = (r, fnd, repo) => {
+      if (r.m !== 'GET') return false;
+      if (PUBLIC_FILE_PATH.test(r.p) || isListed(repo, r.p) || fnd.publicResponse) return true;
+      return !!fnd.nextGet && (marksPublic(r.f) || readsNothingPrivate(r.f, /\[/.test(r.p)));
+    };
+    const srcCache = new Map();
+    const srcOf = (p) => { if (!srcCache.has(p)) { let s = ''; try { s = fs.readFileSync(path.join(root, p), 'utf8'); } catch { /* gone or unreadable: fingerprints as empty */ } srcCache.set(p, s); } return srcCache.get(p); };
+    const jsFiles = scan.files.filter((f) => /^(typescript|javascript)$/.test(f.lang || '') && !TEST_FILE.test(f.path));
+    const defCache = new Map();
+    // Every definition of a function, middleware or method with this name in the project's JS/TS, whole.
+    // ponytail: found by name, not by resolving imports, so two functions with one name both count (extra re-checks, never a miss)
+    const definitionsOf = (name) => {
+      if (defCache.has(name)) return defCache.get(name);
+      const n = name.replace(/[$]/g, '\\$&');
+      const def = new RegExp(`^[ \\t]*(?:(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?function\\s*\\*?\\s*${n}\\b|(?:export\\s+)?(?:const|let|var)\\s+${n}\\s*(?::[^=\\n]+)?=|(?:module\\.)?exports\\.${n}\\s*=|(?:(?:public|private|protected|static|async|readonly)\\s+)*${n}\\s*(?:<[^>\\n]*>)?\\s*\\([^)\\n]*\\)\\s*(?::[^{\\n]+)?\\{|${n}\\s*:\\s*(?:async\\s*)?(?:function\\b|\\(|[A-Za-z_$][\\w$]*\\s*=>))`, 'gm');
+      const out = [];
+      for (const f of jsFiles) { const src = srcOf(f.path); for (const m of src.matchAll(def)) out.push(src.slice(m.index, statementEnd(src, m.index))); }
+      defCache.set(name, out.sort());
+      return defCache.get(name);
+    };
+    // The reviewed code of one route: the whole registration call, plus the definition of every function it names
+    // (handlers, wrappers like asyncHandler(fn), middleware like verifySig or rateLimit(...)), the file's router-wide
+    // `.use(...)` checks above it, checks added where its router is mounted, and the functions those call.
+    // ponytail: two levels deep (route -> controller -> service); a change three calls down goes unnoticed
+    const routeCode = (r) => {
+      const src = srcOf(r.f);
+      const start = src.split('\n').slice(0, r.l - 1).join('\n').length + (r.l > 1 ? 1 : 0);
+      const lang = scanByPath.get(r.f)?.lang;
+      if (!/^(typescript|javascript)$/.test(lang || '')) {
+        // Python and the rest: the decorator and the function under it, up to the next route in the file
+        const next = graph.routes.filter((x) => x.f === r.f && x.l > r.l).map((x) => x.l).sort((a, b) => a - b)[0];
+        return src.split('\n').slice(r.l - 1, next ? next - 1 : undefined).join('\n');
+      }
+      const open = /^[^\n]*?\.\w+\s*\(/.exec(src.slice(start));
+      // No call on the route line (a Nest @Post() decorator, an exported Serverless handler or Next.js route handler):
+      // the decorators around it and the whole function or method they mark, so a body edit still changes the fingerprint
+      const declared = () => {
+        let from = start;
+        while (from > 0) {
+          const lineStart = src.lastIndexOf('\n', from - 2) + 1;
+          if (!/^\s*@/.test(src.slice(lineStart, from))) break;
+          from = lineStart;
+        }
+        let i = start;
+        for (let m; (m = /^\s*@[\w$.]+\s*/.exec(src.slice(i)));) { i += m[0].length; if (src[i] === '(') i = groupEnd(src, i); }
+        return src.slice(from, statementEnd(src, i));
+      };
+      const call = open ? src.slice(start, groupEnd(src, start + open[0].length - 1)) : declared();
+      const before = src.slice(0, start);
+      const uses = [...before.matchAll(/\b\w+\.use\s*\(/g)].map((m) => before.slice(m.index, groupEnd(before, m.index + m[0].length - 1)));
+      const mounted = (scan.routes || []).find((x) => x.file === r.f && x.line === r.l && x.method === r.m)?.mountMw || [];
+      const names = new Set([...[call, ...uses].flatMap((t) => stripStrings(t).slice(t.indexOf('(') + 1).match(/[A-Za-z_$][\w$]*/g) || []), ...mounted.filter((x) => typeof x === 'string')]);
+      for (const k of NOT_NAMES) names.delete(k);
+      const defs = [...names].sort().flatMap(definitionsOf);
+      // one level further: what those handlers and checks call (the service behind a thin controller)
+      const called = new Set(defs.flatMap((d) => [...stripStrings(d).matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)].map((m) => m[1])));
+      for (const k of [...names, ...NOT_NAMES]) called.delete(k);
+      return [call, ...uses, ...defs, ...[...called].sort().flatMap(definitionsOf)].join('\n');
+    };
+    // one address can be registered in several files (a fallback binding): all of them count
+    const endpointCode = (key) => fingerprint(graph.routes.filter((x) => `${x.m} ${x.p}` === key).map(routeCode).sort().join('\n'));
+    graph.routes.forEach((r, i) => {
+      const own = routeFinding.get(`${r.f}|${r.l}|${r.m}|${r.p}`) || routeFinding.get(`${r.f}|${r.l}|${r.m}`);
+      const fnd = /\.cs$/.test(r.f) ? csFinding(own, r, cs) : own;
+      if (!fnd) return; // framework we don't analyse: say nothing
+      const gf = fileByPath.get(r.f);
+      if (!gf || kinds(gf.n).some((k) => NOT_USED_KINDS.has(k)) || TEST_FILE.test(r.f)) return;
+      const repo = gf.r ?? '';
+      if (!perRepo.has(repo)) perRepo.set(repo, { guarded: 0, total: 0, open: [], misplaced: [], guardCounts: new Map(), fileGuards: new Map(), guardedIn: new Map() });
+      const pr = perRepo.get(repo);
+      pr.total++; // checked, so "What was checked" counts it
+      if (fnd.public) return; // [AllowAnonymous] / .AllowAnonymous(): public on purpose
+      // a Flask before_request or FastAPI middleware guards that Python app, not a JavaScript server beside it;
+      // a Nest APP_GUARD or useGlobalGuards() guards Nest's controllers, not an Express or Next.js server beside it;
+      // an ASP.NET Core fallback policy guards its own project (the .csproj folder), and nothing else guards C# endpoints
+      const csRoute = /\.cs$/.test(r.f);
+      const global = (globalGuards.get(repo) || []).find((g) => ((g.framework === 'flask' || g.framework === 'fastapi') && /\.py$/.test(r.f))
+        || (g.framework === 'express' && !csRoute) || (g.framework === 'next' && !csRoute && fnd.fn === r.m)
+        || (g.framework === 'aspnet' && csRoute && cs.projectOf(g.file) === cs.projectOf(r.f))
+        || (g.framework === 'nest' && fnd.nest && !fnd.nestPublic));
+      // an unrecognised decorator that turns out to be an auth wrapper defined elsewhere in the project
+      const viaWrapper = !fnd.via && fnd.decos?.find((d) => guardDefs.get(d)?.some((g) => (g.file.split('/')[0] === r.f.split('/')[0])));
+      const mounted = !fnd.via && mountGuard.get(`${r.f}|${r.l}|${r.m}`);
+      // a parameter typed with a dependency alias that checks the caller: `user: AdminUser`
+      const viaAlias = !fnd.via && fnd.types?.find((t) => depGuards.get(repo)?.aliases.has(t));
+      // a FastAPI dependency whose name doesn't say it checks, but whose code does (pyDependencyGuards)
+      const viaDep = !fnd.via && fnd.depRefs?.find((ref) => depGuards.get(repo)?.checks(ref))?.replace(/^\w+:/, '');
+      const viaSignatureHelper = !fnd.via && fnd.calls?.find((name) =>
+        (verifiedHelpers.get(repo)?.get(name) || []).some((helper) => helperImported(r.f, helper, name)));
+      if (fnd.via || global || viaWrapper || mounted || viaAlias || viaDep || viaSignatureHelper) {
+        pr.guarded++; pr.guardedIn.set(r.f, (pr.guardedIn.get(r.f) || 0) + 1);
+        // what the result rests on when only an app-wide check clears an endpoint, so the panel can name it (#72)
+        if (global && !fnd.via && !viaWrapper && !viaAlias && !viaDep && !viaSignatureHelper && (!mounted || mounted === global.name)) {
+          const k = `${global.file}|${global.line}`;
+          if (!appWide.has(k)) appWide.set(k, { ...(repo && repo !== '.' ? { repo } : {}), name: global.name || global.file.split('/').pop(), file: global.file, line: global.line, endpoints: 0 });
+          appWide.get(k).endpoints++;
+        }
+        const name = fnd.guard || viaWrapper || mounted || viaAlias || viaDep;
+        if (name) {
+          pr.guardCounts.set(name, (pr.guardCounts.get(name) || 0) + 1);
+          if (!pr.fileGuards.has(r.f)) pr.fileGuards.set(r.f, new Map());
+          pr.fileGuards.get(r.f).set(name, (pr.fileGuards.get(r.f).get(name) || 0) + 1);
+        }
+        return;
+      }
+      if (r.m === 'OPTIONS' || r.m === 'HEAD' || fnd.notAllowed || fnd.guest || fnd.quiet) return;
+      // webhook receivers: by URL, or a webhook-ish handler in a webhook file (not that file's admin endpoints)
+      const webhook = (WEBHOOK_PATH.test(r.p) && !WEBHOOK_ADMIN.test(r.p)) || (/webhook|hooks?\//i.test(r.f) && /webhook|hook|notify|event|ingress|pubsub|callback|receive|inbound/i.test(r.h || '') && !/create|list|manage|register|delete|test|setup|sync/i.test((r.h || '') + r.p));
+      if (webhook && fnd.signed) return;
+      // a Stripe webhook that doesn't check Stripe's signature has its own, more specific issue
+      if (stripeFiles.has(r.f) && (webhook || /stripe|payment|hook/i.test(r.p) || graph.routes.filter((x) => x.f === r.f && x.m !== 'GET').length === 1)) return;
+      if (!webhook && PUBLIC_PATH.test(r.p.replace(/<[^>]*>|\{[^}]*\}|:\w+|\[[^\]]*\]/g, 'x'))) return;
+      if ((r.p === '/' || LEGAL_PAGE.test(r.p)) && r.m === 'GET') return;
+      if (!webhook && publicByDesign(r, fnd, repo)) return;
+      const ok = acceptedEndpoint.get(`${r.m} ${r.p}`);
+      if (ok && judge(ok, endpointCode(`${r.m} ${r.p}`))) return;
+      if (ok) reviewAgain.set('r:' + i, ok);
+      const entry = { i, r, fnd, write: !['GET', 'ANY'].includes(r.m), webhook };
+      if (fnd.misplaced) pr.misplaced.push(entry); else pr.open.push(entry);
+    });
+    for (const [repo, pr] of perRepo) {
+      const repoName = repo === '.' ? '' : repo; // a single repo at the root has no name to show
+      const top = (m) => m && [...m.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      // prefer what this file already uses, then the project's most common real (non-wrapper) check
+      const guardHint = (file, lang) => {
+        // a base controller or hub that carries [Authorize] isn't a check to copy onto an endpoint
+        const copyable = (m) => m && new Map([...m].filter(([n]) => !guardDefs.get(n)?.some((g) => g.base)));
+        const local = top(copyable(pr.fileGuards.get(file)));
+        const name = local || top(new Map([...copyable(pr.guardCounts)].filter(([n]) => !guardDefs.get(n)?.every((g) => g.wrapper))));
+        if (!name) return `the project's existing login check (find how other protected endpoints verify the user; if there is none, ask me before adding one)`;
+        const defs = guardDefs.get(name) || [];
+        const where = defs.find((g) => g.file === file) ? 'defined in this file' : defs.length ? `defined in ${defs[0].file}` : '';
+        const how = guardLabel(name, defs, lang);
+        return `the same check ${local ? 'the other endpoints in this file' : 'the protected endpoints'} already use (${how}${where ? ', ' + where : ''})`;
+      };
+      const routeLine = (e) => `- ${e.r.m} ${e.r.p} — ${e.r.f}:${e.r.l}${e.fnd.fn && !/^[A-Z]+$/.test(e.fnd.fn) ? ` (${e.fnd.fn})` : ''}${e.fnd.defFile ? `, route registered in ${e.fnd.defFile}:${e.fnd.defLine}` : ''}`;
+      if (pr.misplaced.length) {
+        const list = pr.misplaced;
+        issues.push({
+          id: 'misplaced-guard:' + repo, kind: 'unprotected-endpoint', severity: 'high',
+          title: 'A login check is in the wrong place, so it does nothing',
+          detail: `On ${plural(list.length, 'endpoint')} the login check (@${list[0].fnd.misplaced}) is written above the route line instead of below it. Flask only sees what's below, so ${list.length === 1 ? 'it is' : 'they are'} open to anyone even though ${list.length === 1 ? 'it looks' : 'they look'} protected.`,
+          items: list.slice(0, 24).map((e) => 'r:' + e.i),
+          notes: Object.fromEntries(list.slice(0, 24).map((e) => ['r:' + e.i, `@${e.fnd.misplaced} sits above the route line, so it is skipped`])),
+          locations: list.map((e) => ({ file: e.r.f, line: e.r.l })),
+          fix: [`Security fix: these endpoints have their auth decorator above the route decorator, so the framework registers the unprotected function:`, ...list.map(routeLine), ``, `Move each auth decorator directly below the @…route(...) line (route decorator first, then the auth decorator, then def). Change nothing else, then run the tests that cover these endpoints.`].join('\n'),
+        });
+      }
+      if (!pr.open.length) continue;
+      // Nothing in this repo checks the caller: probably protected elsewhere (gateway, private network) or not at all.
+      if (pr.guarded === 0) {
+        const list = pr.open.sort((a, b) => b.write - a.write);
+        issues.push({
+          id: 'no-auth:' + repo, kind: 'unprotected-endpoint', severity: 'medium',
+          title: `None of ${repoName ? `${repoName}’s` : 'your'} endpoints check who is calling`,
+          detail: `${plural(list.length, 'endpoint')} answer anyone who knows the address, with no login check in the code. That's fine only if this server is private (for example behind a company network or a gateway that checks logins); otherwise anyone could read or change its data.`,
+          items: list.slice(0, 24).map((e) => 'r:' + e.i),
+          notes: Object.fromEntries(list.slice(0, 24).map((e) => ['r:' + e.i, e.write ? 'Changes data, no login check' : 'No login check'])),
+          locations: list.map((e) => ({ file: e.r.f, line: e.r.l })),
+          fix: [`Review access control${repoName ? ` in ${repoName}` : ''}. None of these endpoints verify the caller in code:`, ...list.slice(0, 40).map(routeLine), list.length > 40 ? `- …and ${list.length - 40} more` : null, ``, `First tell me in plain words whether this server is reachable from the internet and whether anything in front of it (gateway, network rules) checks logins. If it is public, propose the smallest safe way to require login for the data-changing endpoints (POST/PUT/PATCH/DELETE) first, show me the plan, and wait for my OK before changing code.`].filter((x) => x !== null).join('\n'),
+        });
+        continue;
+      }
+      // One issue per route file
+      const byFile = new Map();
+      for (const e of pr.open) { if (!byFile.has(e.r.f)) byFile.set(e.r.f, []); byFile.get(e.r.f).push(e); }
+      for (const [file, list] of byFile) {
+        list.sort((a, b) => b.write - a.write || a.r.l - b.r.l);
+        const writes = list.filter((e) => e.write && !e.webhook), hooks = list.filter((e) => e.webhook), reads = list.filter((e) => !e.write && !e.webhook);
+        // many providers can't sign webhooks at all, so an unsigned one alone stays low
+        const sev = writes.length ? 'high' : reads.length > 2 ? 'medium' : 'low';
+        const lang = scanByPath.get(file)?.lang;
+        const fileGuarded = pr.guardedIn.get(file) || 0;
+        const sv = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+        const parts = [];
+        if (writes.length) parts.push(sv(writes.length, 'endpoint that changes data (create, update or delete)', 'endpoints that change data (create, update or delete)'));
+        if (reads.length) parts.push(sv(reads.length, 'endpoint that returns data', 'endpoints that return data'));
+        const nOpen = writes.length + reads.length;
+        const hookText = hooks.length ? `${sv(hooks.length, 'webhook (an automatic message from another service) is', 'webhooks (automatic messages from another service) are')} accepted without checking that ${hooks.length === 1 ? 'it really comes' : 'they really come'} from that service, so anyone could send fake ones. Some providers can't sign their messages; if so, that's expected.` : '';
+        issues.push({
+          id: 'open-endpoints:' + file, kind: 'unprotected-endpoint', severity: sev,
+          title: writes.length ? `Anyone could change data through ${nameOf(file)}` : hooks.length ? `Anyone could send fake events to ${nameOf(file)}` : `Anyone could read data from ${nameOf(file)}`,
+          detail: [
+            parts.length ? `${file.split('/').pop()} has ${parts.join(' and ')} with no login check, so anyone who finds the address can use ${nOpen === 1 ? 'it' : 'them'}${fileGuarded > 0 ? ` (${sv(fileGuarded, 'other endpoint', 'other endpoints')} in the same file ${fileGuarded === 1 ? 'is' : 'are'} protected)` : ''}. If ${nOpen === 1 ? 'it is' : 'some are'} meant to be public, that's fine; otherwise ${nOpen === 1 ? 'it needs' : 'they need'} a login check.` : '',
+            parts.length && hooks.length ? `It also accepts ${sv(hooks.length, 'webhook', 'webhooks')} without checking who sent ${hooks.length === 1 ? 'it' : 'them'}.` : hookText,
+          ].filter(Boolean).join(' '),
+          items: list.slice(0, 24).map((e) => 'r:' + e.i),
+          notes: Object.fromEntries(list.slice(0, 24).map((e) => ['r:' + e.i, e.webhook ? 'Webhook with no visible signature check' : e.write ? 'Changes data, no login check' : 'Returns data, no login check'])),
+          locations: list.map((e) => ({ file: e.r.f, line: e.r.l })),
+          fix: [
+            `Security fix in ${file}: these endpoints don't check who is calling:`,
+            ...list.map((e) => routeLine(e) + (e.webhook ? ' [webhook]' : '')),
+            ``,
+            `For each endpoint that isn't meant to be public, add ${guardHint(file, lang)}.`,
+            hooks.length ? `For webhooks, verify the provider's signature (using its signing secret from an environment variable) before doing anything, and reject requests that fail.` : null,
+            `If an endpoint is intentionally public (for example a public page or a health check), leave it and tell me why. Don't change anything else; afterwards list exactly which endpoints you protected and run the related tests.`,
+          ].filter((x) => x !== null).join('\n'),
+        });
+      }
+    }
+  });
 
   // ---------- unused files ----------
-  const incoming = new Set();
-  for (const l of graph.links) if (l.a !== l.b && l.b.startsWith('f:')) incoming.add(l.b.slice(2));
-  const entry = new Set(graph.project?.entrypoints || []);
-  const routeFiles = new Set(graph.routes.map((r) => r.f));
-  for (const fl of graph.flows || []) for (const s of fl.steps || []) if (s.ref?.startsWith('f:')) entry.add(s.ref.slice(2));
-  // Expo Router makes every file in an app's app/ (or src/app/) folder a screen, found by its path, so nothing
-  // imports them. (Next.js's app/ folder only counts its page, layout, route… files: see below.)
-  const expoRouterDirs = [];
-  for (const f of scan.files) {
-    if (!/(^|\/)package\.json$/.test(f.path)) continue;
-    let pj = null;
-    try { pj = JSON.parse(readSource(f.path).replace(/^\uFEFF/, '')); } catch { continue; }
-    const deps = { ...pj?.dependencies, ...pj?.devDependencies, ...pj?.peerDependencies };
-    if (!deps['expo-router'] && !/^expo-router\//.test(String(pj?.main || ''))) continue;
-    const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/') + 1) : '';
-    expoRouterDirs.push(dir + 'app/', dir + 'src/app/');
-  }
-  const expoScreen = (p) => expoRouterDirs.some((d) => p.startsWith(d));
-  const candidates = graph.files.filter((f) => {
-    if (incoming.has(f.p) || entry.has(f.p) || routeFiles.has(f.p) || !USED_LANGS.has(f.l)) return false;
-    if (expoScreen(f.p)) return false;
-    // Shopify loads a theme's layouts, templates, sections and blocks by name
-    if (f.l === 'liquid' && !/(^|\/)snippets\//.test(f.p)) return false;
-    if (TEST_FILE.test(f.p) || SPECIAL_FILE.test(f.p) || /(^|\/)app\/.*\/(page|layout|route|loading|error|template|default)\.[jt]sx?$/.test(f.p)) return false;
-    if (/(^|\/)src\/routes\//.test(f.p) && /\+|\$|\[/.test(f.p.split('/').pop())) return false;
-    if (kinds(f.n).some((k) => NOT_USED_KINDS.has(k))) return false;
-    if (findings(f.p).some((x) => x.k === 'runnable' || x.k === 'route')) return false;
-    return true;
-  });
-  // Safety net for dynamic loading: skip a file whose name appears in any other source file.
-  if (candidates.length) {
-    const want = new Map(candidates.map((f) => [stemOf(f.p), f.p]));
-    const dotted = [...want.keys()].some((k) => k.includes('.'));
-    const mentioned = new Set();
+  runCheck('unused-files', 'Unused files', () => {
+    const incoming = new Set();
+    for (const l of graph.links) if (l.a !== l.b && l.b.startsWith('f:')) incoming.add(l.b.slice(2));
+    const entry = new Set(graph.project?.entrypoints || []);
+    const routeFiles = new Set(graph.routes.map((r) => r.f));
+    for (const fl of graph.flows || []) for (const s of fl.steps || []) if (s.ref?.startsWith('f:')) entry.add(s.ref.slice(2));
+    // Expo Router makes every file in an app's app/ (or src/app/) folder a screen, found by its path, so nothing
+    // imports them. (Next.js's app/ folder only counts its page, layout, route… files: see below.)
+    const expoRouterDirs = [];
     for (const f of scan.files) {
-      if (!['code', 'config', 'docs'].includes(f.category) || f.tooLarge) continue;
-      let src;
-      try { src = fs.readFileSync(path.join(root, f.path), 'utf8'); } catch { continue; }
-      for (const tok of new Set(src.match(/[\w$-]+/g) || [])) { const p = want.get(tok); if (p && p !== f.path) mentioned.add(p); }
-      // a dotted name (users.service, from './users/users.service.js'), which the words above split at the dot
-      if (dotted) for (const tok of new Set(src.match(/[\w$-]+(?:\.[\w$-]+)+/g) || [])) {
-        const parts = tok.split('.', 6); // a name has a few dots at most; a long chain of them is code
-        for (let k = 2, name = parts[0]; k <= parts.length; k++) { name += '.' + parts[k - 1]; const p = want.get(name); if (p && p !== f.path) mentioned.add(p); }
+      if (!/(^|\/)package\.json$/.test(f.path)) continue;
+      let pj = null;
+      try { pj = JSON.parse(readSource(f.path).replace(/^\uFEFF/, '')); } catch { continue; }
+      const deps = { ...pj?.dependencies, ...pj?.devDependencies, ...pj?.peerDependencies };
+      if (!deps['expo-router'] && !/^expo-router\//.test(String(pj?.main || ''))) continue;
+      const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/') + 1) : '';
+      expoRouterDirs.push(dir + 'app/', dir + 'src/app/');
+    }
+    const expoScreen = (p) => expoRouterDirs.some((d) => p.startsWith(d));
+    const candidates = graph.files.filter((f) => {
+      if (incoming.has(f.p) || entry.has(f.p) || routeFiles.has(f.p) || !USED_LANGS.has(f.l)) return false;
+      if (expoScreen(f.p)) return false;
+      // Shopify loads a theme's layouts, templates, sections and blocks by name
+      if (f.l === 'liquid' && !/(^|\/)snippets\//.test(f.p)) return false;
+      if (TEST_FILE.test(f.p) || SPECIAL_FILE.test(f.p) || /(^|\/)app\/.*\/(page|layout|route|loading|error|template|default)\.[jt]sx?$/.test(f.p)) return false;
+      if (/(^|\/)src\/routes\//.test(f.p) && /\+|\$|\[/.test(f.p.split('/').pop())) return false;
+      if (kinds(f.n).some((k) => NOT_USED_KINDS.has(k))) return false;
+      if (findings(f.p).some((x) => x.k === 'runnable' || x.k === 'route')) return false;
+      return true;
+    });
+    // Safety net for dynamic loading: skip a file whose name appears in any other source file.
+    if (candidates.length) {
+      const want = new Map(candidates.map((f) => [stemOf(f.p), f.p]));
+      const dotted = [...want.keys()].some((k) => k.includes('.'));
+      const mentioned = new Set();
+      for (const f of scan.files) {
+        if (!['code', 'config', 'docs'].includes(f.category) || f.tooLarge) continue;
+        let src;
+        try { src = fs.readFileSync(path.join(root, f.path), 'utf8'); } catch { continue; }
+        for (const tok of new Set(src.match(/[\w$-]+/g) || [])) { const p = want.get(tok); if (p && p !== f.path) mentioned.add(p); }
+        // a dotted name (users.service, from './users/users.service.js'), which the words above split at the dot
+        if (dotted) for (const tok of new Set(src.match(/[\w$-]+(?:\.[\w$-]+)+/g) || [])) {
+          const parts = tok.split('.', 6); // a name has a few dots at most; a long chain of them is code
+          for (let k = 2, name = parts[0]; k <= parts.length; k++) { name += '.' + parts[k - 1]; const p = want.get(name); if (p && p !== f.path) mentioned.add(p); }
+        }
+      }
+      const unused = candidates.filter((f) => !mentioned.has(f.p) && !LOADED_BY_NAME.test(readSource(f.p).split('\n', 20).map((l) => l.slice(0, 300)).join('\n')));
+      // A module where most files look unused is more likely loaded in a way we can't see; stay quiet.
+      const byNode = new Map();
+      for (const f of unused) { if (!byNode.has(f.n)) byNode.set(f.n, []); byNode.get(f.n).push(f); }
+      const groups = [...byNode.entries()].filter(([n, list]) => { const total = graph.files.filter((f) => f.n === n).length; return n === 'unassigned' || list.length <= 3 || list.length / total <= 0.6; }).sort((a, b) => b[1].length - a[1].length);
+      const MAX = 5;
+      const merged = groups.length > MAX ? [...groups.slice(0, MAX - 1), ['', groups.slice(MAX - 1).flatMap(([, l]) => l)]] : groups;
+      for (const [nid, list] of merged) {
+        list.sort((a, b) => b.loc - a.loc);
+        const where = nid ? label(nid) : 'other areas';
+        const lines = list.reduce((s, f) => s + f.loc, 0);
+        issues.push({
+          id: 'unused:' + (nid || 'other'), kind: 'unused-file', severity: 'low',
+          title: list.length === 1 ? `A file in ${where} looks unused` : `${list.length} files in ${where} look unused`,
+          detail: `Nothing in the app imports or calls ${list.length === 1 ? 'this file' : 'these files'} (${lines.toLocaleString('en-US')} lines). Leftover code confuses AI assistants, which may edit or copy the wrong version. Double-check before deleting: some files are loaded in ways the map can't see.`,
+          items: list.slice(0, 24).map((f) => 'f:' + f.p),
+          notes: Object.fromEntries(list.slice(0, 24).map((f) => ['f:' + f.p, `Nothing uses this file (${f.loc.toLocaleString('en-US')} lines)`])),
+          locations: list.map((f) => ({ file: f.p, line: 1 })),
+          fix: [`Cleanup check: these files look unused (nothing imports or calls them):`, ...list.slice(0, 40).map((f) => `- ${f.p}`), list.length > 40 ? `- …and ${list.length - 40} more` : null, ``, `For each file, search the codebase (including configs, scripts, HTML templates and dynamic imports) to confirm nothing uses it. Then tell me which ones are safe to delete and which are actually used, with one line of evidence each. Don't delete anything until I confirm.`].filter((x) => x !== null).join('\n'),
+        });
       }
     }
-    const unused = candidates.filter((f) => !mentioned.has(f.p) && !LOADED_BY_NAME.test(readSource(f.p).split('\n', 20).map((l) => l.slice(0, 300)).join('\n')));
-    // A module where most files look unused is more likely loaded in a way we can't see; stay quiet.
-    const byNode = new Map();
-    for (const f of unused) { if (!byNode.has(f.n)) byNode.set(f.n, []); byNode.get(f.n).push(f); }
-    const groups = [...byNode.entries()].filter(([n, list]) => { const total = graph.files.filter((f) => f.n === n).length; return n === 'unassigned' || list.length <= 3 || list.length / total <= 0.6; }).sort((a, b) => b[1].length - a[1].length);
-    const MAX = 5;
-    const merged = groups.length > MAX ? [...groups.slice(0, MAX - 1), ['', groups.slice(MAX - 1).flatMap(([, l]) => l)]] : groups;
-    for (const [nid, list] of merged) {
-      list.sort((a, b) => b.loc - a.loc);
-      const where = nid ? label(nid) : 'other areas';
-      const lines = list.reduce((s, f) => s + f.loc, 0);
-      issues.push({
-        id: 'unused:' + (nid || 'other'), kind: 'unused-file', severity: 'low',
-        title: list.length === 1 ? `A file in ${where} looks unused` : `${list.length} files in ${where} look unused`,
-        detail: `Nothing in the app imports or calls ${list.length === 1 ? 'this file' : 'these files'} (${lines.toLocaleString('en-US')} lines). Leftover code confuses AI assistants, which may edit or copy the wrong version. Double-check before deleting: some files are loaded in ways the map can't see.`,
-        items: list.slice(0, 24).map((f) => 'f:' + f.p),
-        notes: Object.fromEntries(list.slice(0, 24).map((f) => ['f:' + f.p, `Nothing uses this file (${f.loc.toLocaleString('en-US')} lines)`])),
-        locations: list.map((f) => ({ file: f.p, line: 1 })),
-        fix: [`Cleanup check: these files look unused (nothing imports or calls them):`, ...list.slice(0, 40).map((f) => `- ${f.p}`), list.length > 40 ? `- …and ${list.length - 40} more` : null, ``, `For each file, search the codebase (including configs, scripts, HTML templates and dynamic imports) to confirm nothing uses it. Then tell me which ones are safe to delete and which are actually used, with one line of evidence each. Don't delete anything until I confirm.`].filter((x) => x !== null).join('\n'),
-      });
-    }
-  }
+  });
 
   // ---------- very large files ----------
-  const big = graph.files.filter((f) => f.loc > 1000 && USED_LANGS.has(f.l) && !TEST_FILE.test(f.p) && !/(^|\/)(migrations|alembic|versions|fixtures?|seeds?|generated|__generated__)\//i.test(f.p) && !/\.d\.ts$/.test(f.p)).sort((a, b) => b.loc - a.loc);
-  if (big.length) {
-    const huge = big.filter((f) => f.loc >= 2000);
-    issues.push({
-      id: 'large-files', kind: 'large-file', severity: huge.length ? 'medium' : 'low',
-      title: big.length === 1 ? 'One file is very large' : `${big.length} files are very large`,
-      detail: `${big.length === 1 ? 'This file has' : 'These files each have'} over 1,000 lines${huge.length ? ` (the biggest has ${big[0].loc.toLocaleString('en-US')})` : ''}. AI assistants read and edit big files less reliably: they lose track of what's where and can break one part while fixing another. Splitting them into smaller files by job makes future changes safer.`,
-      items: big.slice(0, 24).map((f) => 'f:' + f.p),
-      notes: Object.fromEntries(big.slice(0, 24).map((f) => ['f:' + f.p, `${f.loc.toLocaleString('en-US')} lines${f.tooLarge ? ': too big for Floorplan to read, so what it connects to and any secrets in it weren’t checked' : ''}`])),
-      locations: big.map((f) => ({ file: f.p, line: 1 })),
-      fix: [`Refactor plan: these files are very large:`, ...big.slice(0, 15).map((f) => `- ${f.p} (${f.loc.toLocaleString('en-US')} lines)`), ``, `Start with ${big[0].p}. Read it and propose how to split it into smaller files, each with one clear job (for example by feature or by type of work), keeping every public function name and behaviour the same. Show me the plan first. After I approve, move code in small steps, update the imports, and run the tests after each step. Don't change behaviour.`].join('\n'),
-    });
-  }
+  runCheck('large-files', 'Very large files', () => {
+    const big = graph.files.filter((f) => f.loc > 1000 && USED_LANGS.has(f.l) && !TEST_FILE.test(f.p) && !/(^|\/)(migrations|alembic|versions|fixtures?|seeds?|generated|__generated__)\//i.test(f.p) && !/\.d\.ts$/.test(f.p)).sort((a, b) => b.loc - a.loc);
+    if (big.length) {
+      const huge = big.filter((f) => f.loc >= 2000);
+      issues.push({
+        id: 'large-files', kind: 'large-file', severity: huge.length ? 'medium' : 'low',
+        title: big.length === 1 ? 'One file is very large' : `${big.length} files are very large`,
+        detail: `${big.length === 1 ? 'This file has' : 'These files each have'} over 1,000 lines${huge.length ? ` (the biggest has ${big[0].loc.toLocaleString('en-US')})` : ''}. AI assistants read and edit big files less reliably: they lose track of what's where and can break one part while fixing another. Splitting them into smaller files by job makes future changes safer.`,
+        items: big.slice(0, 24).map((f) => 'f:' + f.p),
+        notes: Object.fromEntries(big.slice(0, 24).map((f) => ['f:' + f.p, `${f.loc.toLocaleString('en-US')} lines${f.tooLarge ? ': too big for Floorplan to read, so what it connects to and any secrets in it weren’t checked' : ''}`])),
+        locations: big.map((f) => ({ file: f.p, line: 1 })),
+        fix: [`Refactor plan: these files are very large:`, ...big.slice(0, 15).map((f) => `- ${f.p} (${f.loc.toLocaleString('en-US')} lines)`), ``, `Start with ${big[0].p}. Read it and propose how to split it into smaller files, each with one clear job (for example by feature or by type of work), keeping every public function name and behaviour the same. Show me the plan first. After I approve, move code in small steps, update the imports, and run the tests after each step. Don't change behaviour.`].join('\n'),
+      });
+    }
+  });
 
   // ---------- frontend hard-coded to localhost ----------
-  const local = [];
-  for (const f of graph.files) if (isFrontend(f.p)) for (const x of findings(f.p)) if (x.k === 'localhost') local.push({ file: f.p, line: x.line });
-  if (local.length) {
-    const filesL = [...new Set(local.map((x) => x.file))];
-    issues.push({
-      id: 'localhost-url', kind: 'hardcoded-url', severity: 'low',
-      title: 'The app points at your own computer’s address',
-      detail: `${filesL.length === 1 ? 'A frontend file' : `${filesL.length} frontend files`} call${filesL.length === 1 ? 's' : ''} a fixed “localhost” address. That only works on your machine; once the app is online those calls will fail for everyone else.`,
-      items: filesL.slice(0, 24).map((p) => 'f:' + p),
-      notes: Object.fromEntries(filesL.slice(0, 24).map((p) => ['f:' + p, `localhost address on line ${local.filter((x) => x.file === p).map((x) => x.line).join(', ')}`])),
-      locations: local,
-      fix: [`These frontend lines use a hard-coded localhost URL:`, ...local.map((x) => `- ${x.file}:${x.line}`), ``, `Replace each with the project's existing API base URL setting (or add one read from a public environment variable such as NEXT_PUBLIC_API_URL / VITE_API_URL, with the localhost value only in .env.development). Don't change anything else.`].join('\n'),
-    });
+  runCheck('localhost', 'Addresses on your own computer', () => {
+    const local = [];
+    for (const f of graph.files) if (isFrontend(f.p)) for (const x of findings(f.p)) if (x.k === 'localhost') local.push({ file: f.p, line: x.line });
+    if (local.length) {
+      const filesL = [...new Set(local.map((x) => x.file))];
+      issues.push({
+        id: 'localhost-url', kind: 'hardcoded-url', severity: 'low',
+        title: 'The app points at your own computer’s address',
+        detail: `${filesL.length === 1 ? 'A frontend file' : `${filesL.length} frontend files`} call${filesL.length === 1 ? 's' : ''} a fixed “localhost” address. That only works on your machine; once the app is online those calls will fail for everyone else.`,
+        items: filesL.slice(0, 24).map((p) => 'f:' + p),
+        notes: Object.fromEntries(filesL.slice(0, 24).map((p) => ['f:' + p, `localhost address on line ${local.filter((x) => x.file === p).map((x) => x.line).join(', ')}`])),
+        locations: local,
+        fix: [`These frontend lines use a hard-coded localhost URL:`, ...local.map((x) => `- ${x.file}:${x.line}`), ``, `Replace each with the project's existing API base URL setting (or add one read from a public environment variable such as NEXT_PUBLIC_API_URL / VITE_API_URL, with the localhost value only in .env.development). Don't change anything else.`].join('\n'),
+      });
+    }
+  });
+
+  let checked = [];
+  runCheck('checked', 'What was checked', () => { checked = whatWasChecked({ graph, scan, perRepo, live, usesSupabase, supabaseTables, firebaseFiles, findings }); });
+  for (const [check, label] of failed) {
+    const entry = { check, label, checked: false, text: 'couldn’t finish: Floorplan hit an error here, so anything this check would have found is missing', loud: true };
+    const at = checked.findIndex((c) => c.check === check);
+    if (at < 0) checked.push(entry); else checked[at] = entry;
   }
+  if (failed.length) issues.push(failedChecksIssue(failed.map(([, label]) => label)));
 
   const KIND_ORDER = ['secret', 'public-env-secret', 'database-rules', 'stripe-webhook', 'env-file', 'unprotected-endpoint', 'cors', 'large-file', 'hardcoded-url', 'unused-file'];
   issues.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || (b.locations?.length || 0) - (a.locations?.length || 0));
@@ -2331,12 +2368,24 @@ export function buildHealth({ graph, scan, arch, root }) {
   const refOf = (x) => x.endpoint || x.issue;
   // appWide: [{ repo?, name, file, line, endpoints }], the app-wide checks some endpoints count as protected by alone
   return {
-    summary, issues: kept, ...(appWide.size ? { appWide: [...appWide.values()] } : {}), checked: whatWasChecked({ graph, scan, perRepo, live, usesSupabase, supabaseTables, firebaseFiles, findings }),
+    summary, issues: kept, ...(appWide.size ? { appWide: [...appWide.values()] } : {}), checked,
     accepted: accepted.filter((x) => acceptedHits.get(x)?.status === 'ok').map((x) => ({ ref: refOf(x), reason: x.reason })),
     // accepted, but shown again: never pinned, or the code changed after the review. `code` is today's fingerprint.
     recheck: accepted.filter((x) => acceptedHits.get(x) && acceptedHits.get(x).status !== 'ok').map((x) => ({ ref: refOf(x), ...acceptedHits.get(x), reason: x.reason })),
     // an acceptance that matches nothing any more: the endpoint or issue is gone or renamed
     stale: accepted.filter((x) => !acceptedUsed.has(x)).map(refOf),
+  };
+}
+
+/** Checks that stopped on an error found nothing only because they never finished, so the list says so. */
+export function failedChecksIssue(labels) {
+  const one = labels.length === 1;
+  return {
+    id: 'check-failed', kind: 'check-failed', severity: 'medium',
+    title: one ? `The “${labels[0]}” check couldn’t finish` : `${labels.length} checks couldn’t finish: ${labels.join(', ')}`,
+    detail: `Floorplan hit an error while checking this project, so anything ${one ? 'that check' : 'those checks'} would have found is missing from this list. Building the map again runs ${one ? 'it' : 'them'} again; if it keeps happening, please report it.`,
+    items: [], locations: [],
+    fix: `Floorplan's Health ${one ? 'check' : 'checks'} ${labels.map((l) => `“${l}”`).join(', ')} stopped on an error while building the map. Build the map again and show me the warning it prints about ${one ? 'that check' : 'them'}. Don't change any code.`,
   };
 }
 
@@ -2390,6 +2439,8 @@ function whatWasChecked({ graph, scan, perRepo, live, usesSupabase, supabaseTabl
 // in a file. It counts per file, not per line, so an edit higher up the file doesn't bring it back.
 // (assets/ui/20-health.js has the same rule for the page.)
 export function dismissalFor(issue, list) {
+  // an unfinished check names no place, so a dismissal of one would hide every later failure too
+  if (issue.kind === 'check-failed') return null;
   const d = (list || []).find((x) => x && x.id === issue.id);
   if (!d || (d.severity && d.severity !== issue.severity)) return null;
   const left = new Map();

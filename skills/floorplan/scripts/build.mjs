@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileGlob, globProblem, parseArgs, fmtNum, mapDir, keepOutOfGit, toPosix, unattendedMode, printJson, readJsonFile, notMapped } from './lib/common.mjs';
 import { fallbackFileName, fallbackRouteName, routeKey, jargonIn } from './lib/names.mjs';
-import { buildHealth, withDismissed, dismissalFor, maskSecrets } from './lib/health.mjs';
+import { buildHealth, withDismissed, dismissalFor, maskSecrets, failedChecksIssue } from './lib/health.mjs';
 import { scriptJson, scriptCode, withPolicy, editorTemplate, withoutAcceptReasons } from '../assets/page-safety.mjs';
 import { buildPlanHealth } from './lib/blueprint.mjs';
 import { buildScreens } from './lib/screens.mjs';
@@ -603,9 +603,11 @@ const graph = {
 };
 // extension hooks, computed from the finished graph plus the raw scan
 // a blueprint has no code to check, so its Health is a design review of the plan (computed after screens)
-if (!scan.blueprint) try { graph.health = buildHealth({ graph, scan, arch, root }); } catch (e) { warn(`health check failed: ${e.message}`); graph.health = { issues: [] }; }
+// a check that couldn't run is listed as such: an empty list would read as "No problems found"
+const unfinished = (label) => ({ summary: { high: 0, medium: 1, low: 0 }, issues: [failedChecksIssue([label])] });
+if (!scan.blueprint) try { graph.health = buildHealth({ graph, scan, arch, root, onError: (label, e) => warn(`health check "${label}" failed: ${e.message}`) }); } catch (e) { warn(`health check failed: ${e.message}`); graph.health = unfinished('Health'); }
 try { graph.screens = buildScreens({ graph, scan, arch, root }); } catch (e) { warn(`screen detection failed: ${e.message}`); graph.screens = []; }
-if (scan.blueprint) try { graph.health = buildPlanHealth({ graph, scan }); } catch (e) { warn(`design review failed: ${e.message}`); graph.health = { issues: [] }; }
+if (scan.blueprint) try { graph.health = buildPlanHealth({ graph, scan }); } catch (e) { warn(`design review failed: ${e.message}`); graph.health = unfinished('Design review'); }
 // issues people marked "not a problem" on the map (saved by serve.mjs) stay listed, set apart, and leave the counts
 const dismissedFile = path.join(outDir, 'health-dismissed.json');
 if (graph.health?.issues && fs.existsSync(dismissedFile)) {

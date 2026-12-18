@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A map committed to a repository can't make git write files.** When the skill starts it compares the map's recorded commit with the code; a `floorplan/graph.json` shipped in a repository could put a git option there instead (`--output=<file>` overwrote a file) or point at a folder outside the project. Only a commit id and folders inside the project are used now, in the status check and in recent work.
+- **One Health check that hits an error no longer empties the whole list.** Each check runs on its own: the others still report, and the list names the check that couldn't finish instead of saying "No problems found". The build prints the error.
+- **Descriptions and saved flows aren't overwritten when their file is broken.** If a `floorplan/descriptions/*.json` file doesn't parse, `describe.mjs` stops and names it instead of replacing it with an empty skeleton. Saving a flow or marking a Health issue "not a problem" leaves a broken `custom-flows.json` or `health-dismissed.json` as it is and says so; a flow that couldn't be saved there is kept in the browser instead.
+- **The advice for a project that has its own `floorplan` folder is now to rename it.** `--out` isn't supported by every step yet.
+
 ## 0.11.1 (2026-11-22)
 
 Fork release: the author's 0.11.0, plus the fork's own changes from its earlier releases that 0.11.0 doesn't have.

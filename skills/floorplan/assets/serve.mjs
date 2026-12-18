@@ -41,6 +41,14 @@ if (has('stop')) {
 // Health issues marked "not a problem" on the map; build.mjs folds them into graph.json
 const dismissedFile = path.join(here, 'health-dismissed.json');
 const readDismissed = () => { try { const { dismissed } = readJson(dismissedFile); return Array.isArray(dismissed) ? dismissed : []; } catch { return []; } };
+/** The list a request adds to in one of the map's files. A file that doesn't parse is refused, not replaced: it may hold what people saved. */
+function listToUpdate(file, key) {
+  if (!fs.existsSync(file)) return [];
+  let v;
+  try { v = readJson(file); } catch { throw new Error(`${path.basename(file)} isn't valid JSON, so it was left as it is. Fix or delete it, then try again.`); }
+  return Array.isArray(v?.[key]) ? v[key] : [];
+}
+const refuse = (res, e) => { res.writeHead(409, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); };
 const cleanDismissal = (d) => ({
   id: String(d.id).slice(0, 2000),
   locations: (Array.isArray(d.locations) ? d.locations : []).slice(0, 500).map((l) => String(l).slice(0, 1000)),
@@ -567,7 +575,9 @@ const server = http.createServer((req, res) => {
         req.on('data', (d) => { raw += d; if (raw.length > 50000) req.destroy(); });
         req.on('end', () => {
           let body = {}; try { body = JSON.parse(raw); } catch {}
-          let flows = readFlows().filter((x) => x.id !== body.id && x.id !== body.flow?.id);
+          let flows;
+          try { flows = listToUpdate(flowsFile, 'flows'); } catch (e) { return refuse(res, e); }
+          flows = flows.filter((x) => x.id !== body.id && x.id !== body.flow?.id);
           if (req.method === 'POST' && body.flow?.id && Array.isArray(body.flow.steps)) flows.push({ ...body.flow, createdAt: new Date().toISOString() });
           fs.writeFileSync(flowsFile, JSON.stringify({ flows }, null, 2) + '\n');
           res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ flows }));
@@ -583,7 +593,9 @@ const server = http.createServer((req, res) => {
         req.on('end', () => {
           let body = {}; try { body = JSON.parse(raw); } catch {}
           if (typeof body.id !== 'string') { res.writeHead(400); return res.end(); }
-          const dismissed = readDismissed().filter((x) => x.id !== body.id);
+          let dismissed;
+          try { dismissed = listToUpdate(dismissedFile, 'dismissed'); } catch (e) { return refuse(res, e); }
+          dismissed = dismissed.filter((x) => x.id !== body.id);
           if (req.method === 'POST') dismissed.push(cleanDismissal(body));
           fs.writeFileSync(dismissedFile, JSON.stringify({ dismissed }, null, 2) + '\n');
           res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ dismissed }));

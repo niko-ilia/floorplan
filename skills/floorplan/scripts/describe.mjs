@@ -25,6 +25,11 @@ if (!fs.existsSync(graphFile)) {
   if (args.json) await printJson({ schema: SCHEMA, ok: false, errors: ['No floorplan/graph.json. Run build.mjs first.'] }, 1);
   console.error('✗ No floorplan/graph.json. Run build.mjs first.'); process.exit(1);
 }
+async function stop(message) {
+  const fix = `${message}. Fix it, or delete it to start that worksheet over, then run describe.mjs again.`;
+  if (args.json) await printJson({ schema: SCHEMA, ok: false, errors: [fix] }, 1);
+  console.error(`✗ ${fix}`); process.exit(1);
+}
 const g = readJsonFile(graphFile);
 const maxFiles = Number(args['max-files']) || 40;
 const wsDir = path.join(outDir, '.cache', 'worksheets');
@@ -285,10 +290,11 @@ changed: ${f.review}`);
     fs.writeFileSync(path.join(wsDir, `${key}.md`), out.join('\n'));
 
     // skeleton: keep anything already written, add missing keys
-    // (a file that holds something other than an object, or whose files or routes do, counts as empty)
+    // (a file that holds something other than an object, or whose files or routes do, counts as empty; one that
+    // doesn't parse may still hold descriptions someone wrote, so it stops the run instead of being replaced)
     const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
     let existing = {};
-    try { existing = obj(readJsonFile(descFile)); } catch {}
+    if (fs.existsSync(descFile)) try { existing = obj(readJsonFile(descFile)); } catch (e) { await stop(`descriptions/${key}.json is not valid JSON: ${e.message}`); }
     const skel = { files: { ...obj(existing.files) }, routes: { ...obj(existing.routes) } };
     for (const f of chunk) {
       if (!skel.files[f.p]) skel.files[f.p] = { name: f.auto ? fallbackFileName(f.p) : f.name, description: f.auto ? '' : f.d };
