@@ -70,7 +70,7 @@ The scan lists each repo git couldn't list files for, with the likely fix. The u
 If you run Floorplan from CI or a script, [unattended mode](unattended.md) turns these into errors, so a map with a repo missing can't slip through.
 
 ### "floorplan/ already exists here and isn't a map"
-Your project has its own folder called `floorplan`, which Floorplan won't write into. Rename your folder, or ask Claude to build the map somewhere else; the scan and build scripts accept `--out <folder>`.
+Your project has its own folder called `floorplan`, which Floorplan won't write into. Rename your folder, then ask Claude for the floorplan again. Building the map in another folder isn't supported yet.
 
 ### `git status` shows files under `floorplan/`
 They were committed before Floorplan started ignoring the folder. Untrack them, keeping the files on disk:

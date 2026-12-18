@@ -160,7 +160,7 @@ export function mapDir(root, { migrate = !isUnattended() } = {}) {
     console.error(`(moved the existing map from ${LEGACY_MAP_DIR}/ to ${MAP_DIR}/)`);
   }
   if (fs.existsSync(dir) && !isMapDir(dir) && fs.readdirSync(dir).length) {
-    console.error(`✗ ${MAP_DIR}/ already exists here and isn't a map (it's part of the project). Pass --out <folder> to put the map somewhere else.`);
+    console.error(`✗ ${MAP_DIR}/ already exists here and isn't a map (it's part of the project). Rename that folder, then run this again.`);
     process.exit(1);
   }
   return dir;

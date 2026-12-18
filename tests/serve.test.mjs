@@ -97,3 +97,17 @@ test('a malformed address gets an error, and the server keeps running', async ()
   assert.equal((await fetch(base + '/%E0%A4%A')).status, 400);
   assert.equal((await fetch(base + '/')).status, 200);
 });
+
+test('a saved-flows or dismissals file that doesn\'t parse is never overwritten', async () => {
+  for (const [p, name, body] of [['/api/flows', 'custom-flows.json', { flow: { id: 'f1', title: 'New', steps: [] } }], ['/api/health/dismissed', 'health-dismissed.json', { id: 'x' }]]) {
+    const file = path.join(root, 'floorplan', name);
+    const broken = '{ "written": "by hand", }\n';
+    fs.writeFileSync(file, broken);
+    try {
+      const r = await api(p, { method: 'POST', headers: { 'x-floorplan-token': token }, body: JSON.stringify(body) });
+      assert.equal(r.status, 409, name);
+      assert.match((await r.json()).error, new RegExp(`${name.replace('.', '\\.')} isn't valid JSON`));
+      assert.equal(fs.readFileSync(file, 'utf8'), broken, `${name} stays as it was`);
+    } finally { fs.rmSync(file, { force: true }); }
+  }
+});

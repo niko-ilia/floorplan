@@ -36,6 +36,11 @@ try {
       lines.push(`map built ${g.meta.generatedAt} covering ${g.meta.counts.files} files, ${g.nodes.length} nodes.`);
       for (const r of g.meta.repos || []) {
         const abs = path.join(root, r.path);
+        // graph.json may have come with the repository, so git gets only a folder inside the project and a commit
+        // id: anything else could be read as an option (--output=<file> overwrites a file)
+        const rel = path.relative(root, abs);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) { lines.push(`  ${r.path}: outside this project, skipped`); data.repos.push({ path: r.path, compared: false }); continue; }
+        if (r.head && !/^[0-9a-f]{7,64}$/i.test(r.head)) { lines.push(`  ${r.path}: the map's record of its commit isn't a commit id, so changes since can't be counted`); data.repos.push({ path: r.path, compared: false }); continue; }
         const head = git(abs, ['rev-parse', 'HEAD']);
         // compared: false when there's no commit to compare (no git repo now, or none when the map was built)
         if (!head || !r.head) { lines.push(`  ${r.path}: not a git repo now`); data.repos.push({ path: r.path, compared: false }); continue; }

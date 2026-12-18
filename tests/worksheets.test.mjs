@@ -182,3 +182,18 @@ test('maskSecrets hides anything that might be a secret, even where Health stays
   // unquoted values in a settings-style file, which only Health's own check catches
   assert.ok(!maskSecrets(`DB_PASSWORD=${FAKE_PASSWORD}\n`, { path: 'app/settings.ini', lang: 'ini', category: 'config' }).includes(FAKE_PASSWORD));
 });
+
+test('a descriptions file that doesn\'t parse is left as it is: describe.mjs stops and names it', () => {
+  const root = makeProject({ 'app/a.js': 'export const a = 1;\n' });
+  try {
+    mapIt(root, ONE());
+    const file = path.join(root, 'floorplan', 'descriptions', 'app.json');
+    const broken = '{ "files": { "app/a.js": { "name": "Counter", "description": "Written by hand" } }, }\n';
+    fs.writeFileSync(file, broken);
+    let failed;
+    try { run('describe.mjs', root); } catch (e) { failed = e; }
+    assert.ok(failed, 'describe.mjs stops');
+    assert.match(String(failed.stderr), /descriptions\/app\.json is not valid JSON/);
+    assert.equal(fs.readFileSync(file, 'utf8'), broken, 'what was written stays');
+  } finally { cleanup(root); }
+});

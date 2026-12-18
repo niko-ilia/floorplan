@@ -38,7 +38,7 @@
     const rec = { id: issue.id, severity: issue.severity, locations: locsOf(issue), ...(reason ? { reason } : {}) };
     if (SERVER) {
       const r = await fetch('/api/health/dismissed', { method: 'POST', headers: { 'content-type': 'application/json', 'x-floorplan-token': SERVER.token }, body: JSON.stringify(rec) }).then((x) => x.json()).catch(() => null);
-      if (!r) { SC.toast('Couldn’t reach the map server, so this wasn’t saved.'); return false; }
+      if (!Array.isArray(r?.dismissed)) { SC.toast(r?.error || 'Couldn’t reach the map server, so this wasn’t saved.'); return false; }
       dismissed = r.dismissed;
     } else {
       dismissed = [...dismissed.filter((x) => x.id !== issue.id), { ...rec, at: new Date().toISOString() }];
@@ -49,7 +49,7 @@
   async function undoDismissal(issue) {
     if (SERVER) {
       const r = await fetch('/api/health/dismissed', { method: 'DELETE', headers: { 'content-type': 'application/json', 'x-floorplan-token': SERVER.token }, body: JSON.stringify({ id: issue.id }) }).then((x) => x.json()).catch(() => null);
-      if (!r) { SC.toast('Couldn’t reach the map server.'); return; }
+      if (!Array.isArray(r?.dismissed)) { SC.toast(r?.error || 'Couldn’t reach the map server.'); return; }
       dismissed = r.dismissed;
     } else {
       dismissed = dismissed.filter((x) => x.id !== issue.id);

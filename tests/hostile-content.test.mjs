@@ -671,3 +671,33 @@ test('the map shows invisible and reordering characters as a visible marker, and
     assert.deepEqual([...viewer.matchAll(/data-(?:go|sel|ref|flow|play|open|follow|del|rm|copy|cf|sc)="\$\{(?:SC\.)?h\(/g)].map((m) => m[0]), []);
   } finally { cleanup(root); }
 });
+
+// ---------- 7. a map that came with the repository ----------
+
+test('a graph.json committed to the repository can\'t make git write a file or look outside the project', () => {
+  const root = makeProject({ 'index.js': 'export const a = 1;\n' }, { repos: ['.'] });
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'floorplan-elsewhere-'));
+  const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { stdio: 'pipe' });
+  try {
+    gitIn(root, 'add', '.');
+    gitIn(root, 'commit', '-qm', 'first');
+    const victim = path.join(elsewhere, 'victim.txt');
+    fs.writeFileSync(victim, 'important\n');
+    execFileSync('git', ['init', '-q', path.join(elsewhere, 'other')]);
+    gitIn(path.join(elsewhere, 'other'), 'commit', '-q', '--allow-empty', '-m', 'other');
+    const outside = path.relative(root, path.join(elsewhere, 'other'));
+    writeJson(path.join(root, 'floorplan', 'graph.json'), {
+      project: { name: 'Shipped' },
+      meta: { generatedAt: '2026-01-01T00:00:00Z', counts: { files: 1 }, repos: [{ path: '.', head: `--output=${victim}` }, { path: outside, head: 'abc1234' }] },
+      nodes: [], files: [], routes: [],
+    });
+    const status = JSON.parse(run('status.mjs', root, '--json'));
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'important\n', 'the file outside the project is untouched');
+    assert.equal(status.state, 'map');
+    assert.deepEqual(status.repos.map((r) => [r.path, r.compared]), [['.', false], [outside, false]]);
+    assert.match(status.text, /\.: the map's record of its commit isn't a commit id/);
+    assert.match(status.text, /outside this project, skipped/);
+    const recent = JSON.parse(run('recent.mjs', root, '--json'));
+    assert.ok(!recent.repos.some((r) => r.path === outside), 'recent work reads no repository outside the project');
+  } finally { cleanup(root); cleanup(elsewhere); }
+});

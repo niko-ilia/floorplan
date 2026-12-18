@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { SKILL, makeProject, run, scanAndBuild, readGraph, cleanup } from './helpers.mjs';
+import { SKILL, lib, makeProject, run, scanAndBuild, shopApp, readJson, readGraph, cleanup } from './helpers.mjs';
 
 const ARCH = { project: { name: 'Sample', summary: 'A sample app.' }, nodes: [{ id: 'app', label: 'App', kind: 'service', summary: 'The app.', paths: ['**'] }] };
 const byCheck = (graph) => Object.fromEntries(graph.health.checked.map((c) => [c.check, c]));
@@ -142,7 +142,7 @@ function panel(health) {
   const h = (s) => String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
   const SC = {
     graph: { health, meta: { rootName: 'sample' } }, h, exported: false, agent: { name: 'Claude', app: 'Claude Code' },
-    store: { get: (k, d) => d, set() {} }, icons: {}, state: {},
+    store: { get: (k, d) => d, set() {} }, icons: {}, state: {}, technical: () => false, exists: () => false,
     icon: () => '', iconI: () => '', plural: (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`,
     addHeaderButton: (b) => { button = Object.assign(el(), b); return button; },
     addPanelSection: (where, fn) => { sections[where] = fn; },
@@ -174,4 +174,30 @@ test('the Health panel lists what was checked, the gaps standing out, with file 
   const old = panel({ summary: { high: 0, medium: 0, low: 0 }, issues: [] });
   assert.doesNotMatch(old.list, /What was checked/);
   assert.match(old.list, /Nothing stood out\./);
+});
+
+test('a check that hits an error doesn\'t empty Health: the others still report, and the map says which one failed', async () => {
+  const { buildHealth } = await lib('health.mjs');
+  const root = shopApp();
+  try {
+    scanAndBuild(root);
+    const scan = readJson(path.join(root, 'floorplan', '.cache', 'scan.json'));
+    const arch = readJson(path.join(root, 'floorplan', 'architecture.json'));
+    const graph = readGraph(root);
+    // an entry the endpoint check doesn't expect makes that check throw
+    scan.routes = [null, ...scan.routes];
+    const errors = [];
+    const health = buildHealth({ graph, scan, arch, root, onError: (label, e) => errors.push([label, e.message]) });
+    assert.ok(health.issues.some((i) => i.kind === 'secret'), 'the secrets check still reports the hard-coded password');
+    const failed = health.issues.find((i) => i.kind === 'check-failed');
+    assert.ok(failed, 'an issue says a check failed');
+    assert.match(failed.title, /Endpoint sign-in/);
+    assert.notEqual(failed.severity, 'low');
+    assert.deepEqual(errors.map(([label]) => label), ['Endpoint sign-in']);
+    const c = byCheck({ health });
+    assert.equal(c.endpoints.checked, false);
+    assert.equal(c.endpoints.loud, true);
+    assert.match(c.endpoints.text, /couldn’t finish/);
+    assert.doesNotMatch(panel(health).list, /No problems found|Nothing stood out/);
+  } finally { cleanup(root); }
 });
